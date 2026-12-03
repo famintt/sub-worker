@@ -24,7 +24,7 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.1.0";
+const VERSION = "2.1.1";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -865,6 +865,7 @@ function protocolRank(node) {
   }
   if (p.kind === "hy2") return 50;
   if (p.kind === "tuic") return 60;
+  if (p.kind === "snell") return 80;
   if (p.kind === "socks5" || p.kind === "socks") return 70;
   if (p.kind === "trojan") return 75;
   return 90;
@@ -899,6 +900,28 @@ function decodeSafe(text) {
 
 /* ---------------- 链接解析 ---------------- */
 
+// Snell 没有通用分享 URI：Surge/Loon 用 "[Proxy] NAME = snell, HOST, PORT, psk=..., version=N"，
+// sbm/xm 等管理器也是这样输出 Snell 节点。这里把这一行解析成与 URI 节点同构的对象，
+// 让 Clash/Mihomo 订阅也能带上 Snell（v2ray 系没有 Snell，仍然只能跳过）。
+function parseSnellLine(line) {
+  const m = /^\s*([^=]+?)\s*=\s*snell\s*,\s*([^,\s]+)\s*,\s*(\d{1,5})\s*(?:,(.*))?$/i.exec(String(line || ""));
+  if (!m) return null;
+  const server = m[2];
+  const port = Number(m[3]);
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const opts = {};
+  for (const part of String(m[4] || "").split(",")) {
+    const kv = /^\s*([a-z0-9_-]+)\s*=\s*(.*?)\s*$/i.exec(part);
+    if (kv) opts[kv[1].toLowerCase()] = kv[2];
+  }
+  const psk = String(opts.psk || "");
+  if (!psk) return null;
+  const version = Number(opts.version || 5);
+  if (!Number.isInteger(version) || version < 1 || version > 6) return null;
+  const name = m[1].trim();
+  return { kind: "snell", server, port, psk, version, name: name || `Snell-${server}:${port}`, insecure: false, pin: "" };
+}
+
 function safeDecode(value) {
   try { return decodeURIComponent(value || ""); } catch { return value || ""; }
 }
@@ -906,6 +929,8 @@ function safeDecode(value) {
 function parseLink(link) {
   try {
     if (link.startsWith("vmess://")) return parseVmess(link);
+    // 非 URI 形式（Surge 的 snell 行）走专用解析，避免 new URL 直接抛错被吞掉。
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(link)) return parseSnellLine(link);
     const u = new URL(link);
     const kind = u.protocol.replace(/:$/, "").toLowerCase();
     const q = u.searchParams;
@@ -1016,18 +1041,59 @@ function formatOf(request) {
   return "base64";
 }
 
+function versionAtLeast(actual, minimum) {
+  if (!actual) return false;
+  const a = String(actual).split(".").map((x) => Number(x) || 0);
+  const b = String(minimum).split(".").map((x) => Number(x) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return true;
+}
+
+// Snell 的客户端支持窗口不一致，写错版本会让整份订阅失效，所以按 UA 判断能力：
+//   Mihomo < 1.19.34 不认识 version 6；
+//   sing-box 需要 1.14+ 才有 snell 出站。
+// 判断不出来就保守低配，客户端可用 ?snell=all / ?snell=6 / ?snell=5 / ?snell=off 显式覆盖。
+function snellCaps(request) {
+  const u = new URL(request.url);
+  const opt = (u.searchParams.get("snell") || "").toLowerCase();
+  if (opt === "off" || opt === "0" || opt === "none") return { clashSnellMax: 0, singboxSnellMax: 0 };
+  const ua = (request.headers.get("User-Agent") || "").toLowerCase();
+  const grab = (re) => { const m = re.exec(ua); return m ? m[1] : ""; };
+  const mihomo = grab(/mihomo\/v?([0-9][0-9.]*)/);
+  const singbox = grab(/sing-?box\/v?([0-9][0-9.]*)/);
+  let clashSnellMax = versionAtLeast(mihomo, "1.19.34") ? 6 : 5;
+  let singboxSnellMax = versionAtLeast(singbox, "1.14.0") ? 6 : 0;
+  if (opt === "5") {
+    clashSnellMax = 5;
+  } else if (opt === "6") {
+    clashSnellMax = 6;
+    if (singboxSnellMax) singboxSnellMax = 6;
+  } else if (opt === "all" || opt === "1" || opt === "on") {
+    clashSnellMax = 6;
+    singboxSnellMax = 6;
+  }
+  return { clashSnellMax, singboxSnellMax };
+}
+
 function subResponse(nodes, request, extraHeaders) {
   const format = formatOf(request);
   const headers = { ...corsHeaders(), "cache-control": "no-store, max-age=0", "profile-update-interval": "6", ...(extraHeaders || {}) };
+  const caps = snellCaps(request);
   if (format === "clash") {
-    const built = toClash(nodes);
+    const built = toClash(nodes, caps);
     return builtFormatResponse(format, built, headers, "text/yaml; charset=utf-8", nodes.length);
   }
   if (format === "singbox") {
-    const built = toSingbox(nodes);
+    const built = toSingbox(nodes, caps);
     return builtFormatResponse(format, built, headers, "application/json; charset=utf-8", nodes.length);
   }
-  return new Response(encodeBase64(nodes.map((n) => n.link).join("\n")), { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  // base64 是 v2ray 系格式，只保留真正的 URI 节点；Surge 的 snell 行留给 Clash/Mihomo。
+  const uriNodes = nodes.filter((n) => String(n.link || "").includes("://"));
+  return new Response(encodeBase64(uriNodes.map((n) => n.link).join("\n")), { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
 }
 
 // 目标格式表达不了的节点（xhttp、证书指纹等）只跳过该节点并在头部标注数量。
@@ -1068,7 +1134,7 @@ function uniqueNodeName(value, used) {
   return name;
 }
 
-function toClash(nodes) {
+function toClash(nodes, caps) {
   const lines = ["mode: rule", "proxies:"];
   const names = [];
   const unsupported = [];
@@ -1087,6 +1153,12 @@ function toClash(nodes) {
       unsupported.push(displayName);
       continue;
     }
+    // Mihomo 1.19.34 之前不认识 Snell version 6，写进配置会让整份校验失败；
+    // 因此按客户端能力上限裁掉更高版本，而不是让整个订阅不可用。
+    if (p.kind === "snell" && p.version > (caps && caps.clashSnellMax != null ? caps.clashSnellMax : 5)) {
+      unsupported.push(displayName);
+      continue;
+    }
     const name = uniqueNodeName(displayName, usedNames);
     names.push(name);
     count += 1;
@@ -1095,7 +1167,10 @@ function toClash(nodes) {
     lines.push(`    server: ${yamlString(p.server)}`);
     lines.push(`    port: ${p.port}`);
     lines.push("    udp: true");
-    if (p.kind === "vless") {
+    if (p.kind === "snell") {
+      lines.push(`    psk: ${yamlString(p.psk)}`);
+      lines.push(`    version: ${p.version}`);
+    } else if (p.kind === "vless") {
       lines.push(`    uuid: ${yamlString(p.uuid)}`);
       if (p.flow) lines.push(`    flow: ${yamlString(p.flow)}`);
       lines.push(`    tls: ${p.tls ? "true" : "false"}`);
@@ -1190,7 +1265,7 @@ function toClash(nodes) {
   return { text: lines.join("\n") + "\n", unsupported, count };
 }
 
-function toSingbox(nodes) {
+function toSingbox(nodes, caps) {
   const outbounds = [];
   const unsupported = [];
   const usedNames = new Set();
@@ -1198,6 +1273,21 @@ function toSingbox(nodes) {
     const p = node.proxy || parseLink(node.link);
     if (!p) continue;
     const displayName = displayNodeName(node, p);
+    // Snell：sing-box 的 snell 出站只接受 version 4/6（v5 服务端按 4 发出），
+    // 且需要 sing-box 1.14+；能力不足时跳过该节点，不降级也不整份报错。
+    if (p.kind === "snell") {
+      const maxVersion = caps && caps.singboxSnellMax != null ? caps.singboxSnellMax : 0;
+      if (!maxVersion || p.version > maxVersion) { unsupported.push(displayName); continue; }
+      outbounds.push({
+        type: "snell",
+        tag: uniqueNodeName(displayName, usedNames),
+        server: p.server,
+        server_port: p.port,
+        psk: p.psk,
+        version: p.version === 6 ? 6 : 4,
+      });
+      continue;
+    }
     // SW-04：sing-box 没有"证书指纹固定"字段（certificate_public_key_sha256 是公钥 pin，
     // 和证书指纹语义不同，不能混用），因此明确拒绝而不是退化成 insecure。
     if (p.pin) { unsupported.push(displayName); continue; }

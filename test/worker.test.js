@@ -500,3 +500,78 @@ test("a reported machine stays listed even with no manual override", async () =>
   assert.equal(row.nodes, 2);
   assert.equal(row.manual, false);
 });
+
+test("snell lines from Surge-style managers are parsed for Clash and sing-box", async () => {
+  const env = makeEnv();
+  await reportLinks(env, "sgw", [
+    "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?encryption=none&security=tls&sni=a.example#A-CDN",
+    "SG-HZ-Snell = snell, 142.91.98.77, 24443, psk=abcdef0123456789, version=5, reuse=true, tfo=true",
+    "PHX-AMD-Snell = snell, 129.146.251.243, 24444, psk=6f2f05d620608dd96840d2893b98d4d6, version=6, reuse=true, tfo=true",
+  ]);
+
+  // Mihomo 版本未知时保守到 v5：v6 跳过，并如实标注跳过数量。
+  const clash = await call(env, "GET", `/sub/sgw/${READ}?format=clash`);
+  assert.equal(clash.status, 200);
+  const yaml = await clash.text();
+  assert.match(yaml, /type: snell/);
+  assert.match(yaml, /psk: "abcdef0123456789"/);
+  assert.match(yaml, /version: 5/);
+  assert.doesNotMatch(yaml, /24444/);
+  assert.equal(clash.headers.get("x-unsupported-nodes"), "1");
+
+  // 显式放开后 v6 一起输出（调用方已确认内核 >= 1.19.34）。
+  const clashAll = await call(env, "GET", `/sub/sgw/${READ}?format=clash&snell=all`, null, { "user-agent": "clash-verge/v2.4.6" });
+  const yamlAll = await clashAll.text();
+  assert.match(yamlAll, /version: 6/);
+  assert.equal(clashAll.headers.get("x-unsupported-nodes"), null);
+
+  // 客户端不支持时按 UA 判断：mihomo/1.19.33 只给 v5，1.19.34 才给 v6。
+  const oldCore = await call(env, "GET", `/sub/sgw/${READ}?format=clash`, null, { "user-agent": "mihomo/1.19.33" });
+  assert.doesNotMatch(await oldCore.text(), /24444/);
+  const newCore = await call(env, "GET", `/sub/sgw/${READ}?format=clash`, null, { "user-agent": "mihomo/1.19.34" });
+  assert.match(await newCore.text(), /24444/);
+
+  // sing-box：默认（UA 里没有版本号）不加 snell，避免 1.13 加载失败。
+  const sbPlain = await call(env, "GET", `/sub/sgw/${READ}?format=singbox`);
+  assert.equal(sbPlain.status, 200);
+  const plainTags = (await sbPlain.json()).outbounds.map((o) => o.tag);
+  assert.deepEqual(plainTags, ["A-CDN"]);
+
+  // sing-box 1.14+ 才输出，且 v5 服务端按 version 4 发出。
+  const sb14 = await call(env, "GET", `/sub/sgw/${READ}?format=singbox`, null, { "user-agent": "sing-box/1.14.0" });
+  const sbData = await sb14.json();
+  const snells = sbData.outbounds.filter((o) => o.type === "snell");
+  assert.deepEqual(snells.map((o) => [o.tag, o.version]), [["SG-HZ-Snell", 4], ["PHX-AMD-Snell", 6]]);
+  assert.equal(snells[0].psk, "abcdef0123456789");
+  assert.equal(snells[0].server_port, 24443);
+
+  // v2ray 系没有 Snell：base64 订阅不能夹带 Surge 行，否则客户端解析出脏节点。
+  const b64 = await (await call(env, "GET", `/sub/sgw/${READ}`)).text();
+  const lines = unb64(b64).split("\n").filter(Boolean);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^vless:\/\//);
+});
+
+test("snell=off removes snell from every format", async () => {
+  const env = makeEnv();
+  await reportLinks(env, "sgw", [
+    "SG-HZ-Snell = snell, 142.91.98.77, 24443, psk=abcdef0123456789, version=5",
+  ]);
+  const clash = await call(env, "GET", `/sub/sgw/${READ}?format=clash&snell=off`, null, { "user-agent": "mihomo/1.19.34" });
+  assert.equal(clash.status, 501, "整份订阅只有 snell 且被关掉时，明确报不支持而不是给空配置");
+  assert.equal((await call(env, "GET", `/sub/sgw/${READ}?format=singbox&snell=off`)).status, 501);
+});
+
+test("malformed snell lines are ignored instead of breaking the report", async () => {
+  const env = makeEnv();
+  const res = await reportLinks(env, "sgw", [
+    "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?encryption=none&security=tls&sni=a.example#A-CDN",
+    "Broken = snell, 9.9.9.9, not-a-port, psk=x, version=5",
+    "NoPsk = snell, 9.9.9.9, 24443, version=5",
+    "BadVersion = snell, 9.9.9.9, 24443, psk=x, version=9",
+  ]);
+  assert.equal(res.status, 200);
+  const clash = await (await call(env, "GET", `/sub/sgw/${READ}?format=clash`, null, { "user-agent": "mihomo/1.19.34" })).text();
+  assert.match(clash, /type: vless/);
+  assert.doesNotMatch(clash, /type: snell/);
+});

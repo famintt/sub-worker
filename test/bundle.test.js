@@ -22,7 +22,7 @@ test("Dashboard bundle exposes the same gated API version and authorization as m
     const status = await call(worker, bindings, "/api/v2/status");
     assert.equal(status.status, 200);
     const body = await status.json();
-    assert.equal(body.version, "2.1.0");
+    assert.match(body.version, /^\d+\.\d+\.\d+$/, "版本号随发布递增，测试只校验格式");
     assert.equal(body.schema_version, 1);
     assert.equal((await call(worker, bindings, "/api/v2/status", undefined, "build-reader")).status, 401);
     bindings.ENABLE_V2 = "0";

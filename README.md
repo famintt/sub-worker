@@ -242,6 +242,29 @@ ss://
 vmess://
 ```
 
+### Snell 节点
+
+Snell 没有通用分享 URI（Surge/Loon 用 `[Proxy] NAME = snell, HOST, PORT, psk=..., version=N` 行，sbm/xm 也是这样输出），
+本项目会识别这种行并转成对应客户端能吃的形式：
+
+| 目标 | Snell 支持 | 说明 |
+|---|---|---|
+| Clash / Mihomo | 支持 | 输出 `type: snell` + `psk` + `version`；`version: 6` 需要 Mihomo ≥ 1.19.34 |
+| sing-box | 支持（≥ 1.14） | sing-box 的 snell 出站只接受 `version` 4/6，v5 服务端按 `version: 4` 发出 |
+| v2ray 系（base64） | 不支持 | 会从 base64 订阅中剔除，避免客户端解析出脏节点 |
+
+版本能力按客户端 `User-Agent` 判断（`mihomo/1.19.34`、`sing-box/1.14.0`）；判断不出来时保守处理：
+Clash 只给 v5，sing-box 不加 Snell。需要强制时用查询参数：
+
+```text
+?snell=all    # 全部版本都输出（确认客户端内核够新）
+?snell=6      # Clash 允许 v6；sing-box 若本身够新也允许 v6
+?snell=5      # 只输出 v5
+?snell=off    # 不输出 Snell
+```
+
+被跳过的节点数量会写在响应头 `X-Unsupported-Nodes` 里。
+
 ## 配置
 
 | 名称 | 类型 | 必填 | 说明 |
@@ -459,7 +482,8 @@ sub_machine='machine-a'
 - WebUI 用 `ADMIN_TOKEN` 登录，不要把管理密钥发给他人（旧 `/ui/<token>` 路径同样要求管理密钥）；
 - 手动编辑后不会自动合并新上报节点，需要点“恢复自动上报”才会恢复；
 - `workers.dev` 域名在部分地区可能不可达，建议绑定自定义域名；
-- 免费 KV 有写入次数限制，本项目已做内容 hash 去重。
+- 免费 KV 有写入次数限制，本项目已做内容 hash 去重；
+- Snell 只在 Clash/Mihomo 和 sing-box 1.14+ 输出，v2rayN 等 URI 客户端拿不到 Snell 节点。
 
 ## 开发
 
