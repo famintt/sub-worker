@@ -1,5 +1,7 @@
+import { handleV2 } from "./v2.js";
+
 /**
- * sub-worker v2.0.6
+ * sub-worker v2.1.0
  *
  * 固定订阅入口 + 多机器自动上报 + WebUI 机器/节点管理 + 客户端格式适配
  *
@@ -22,7 +24,7 @@
  * WebUI：GET /ui
  */
 
-const VERSION = "2.0.6";
+const VERSION = "2.1.0";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -299,6 +301,18 @@ export default {
     const path = url.pathname;
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders() });
+    if (path.startsWith("/api/v2/")) {
+      return handleV2(request, env, {
+        version: VERSION,
+        bearerOf,
+        checkToken,
+        readLimitedText,
+        normalizeNodes,
+        machineNodes: (env, machine) => nodesOf(env, machine, { repairEmpty: false }),
+        sha256Hex,
+        subResponse,
+      });
+    }
     if (request.method === "GET" && path === "/health") {
       return json({
         ok: true,
@@ -499,12 +513,12 @@ async function loadReport(env, machine) {
   };
 }
 
-async function loadManual(env, machine) {
+async function loadManual(env, machine, { repairEmpty = true } = {}) {
   const rec = await env.SUBS.get(`manual:${machine}`, { type: "json" });
   if (rec && Array.isArray(rec.nodes)) {
     // 空的手工覆盖没有任何内容，却会挡住自动上报（manual 优先），直接清掉让它回到上报数据。
     if (rec.nodes.length === 0) {
-      await env.SUBS.delete(`manual:${machine}`);
+      if (repairEmpty) await env.SUBS.delete(`manual:${machine}`);
       return null;
     }
     return rec;
@@ -533,8 +547,8 @@ async function machineSet(env) {
   return [...names];
 }
 
-async function nodesOf(env, machine) {
-  const manual = await loadManual(env, machine);
+async function nodesOf(env, machine, options) {
+  const manual = await loadManual(env, machine, options);
   if (manual) {
     const nodes = manual.nodes.slice();
     nodes.sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));

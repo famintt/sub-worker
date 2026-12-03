@@ -7,7 +7,8 @@
 ## 特性
 
 - 固定订阅 URL，重启/重新部署 Worker 不变；
-- **单密钥可用**：只设一个 `TOKEN` 就能管理、订阅、上报；需要时可拆成 `ADMIN_TOKEN`/`READ_TOKEN`/按机密钥；
+- **权限分离**：推荐 `ADMIN_TOKEN` / `READ_TOKEN` / 按机上报密钥；旧共享 `TOKEN` 继续兼容 v1；
+- **可选 API v2**：显式开启后可管理来源、filter/rename/sort/dedupe 流水线与 7 天产物，详见 [升级说明](./UPGRADE-v2.1.0.md)；
 - 每台机器一个 `machine` slug，支持单机和合并订阅；
 - **WebUI 可以直接新增机器**，不依赖机器先上报；
 - Cloudflare KV 存储，按内容 SHA-256 去重，相同内容不重复写；
@@ -55,36 +56,26 @@ binding = "SUBS"
 id = "你的 KV namespace id"
 ```
 
-### 2. 设置密钥（只设一个）
+### 2. 设置密钥（推荐分离权限）
 
-```bash
-pnpm exec wrangler secret put TOKEN      # 粘一个 UUID v4
-```
+~~~bash
+pnpm exec wrangler secret put ADMIN_TOKEN  # 管理后台和 API 的随机密钥
+pnpm exec wrangler secret put READ_TOKEN   # 另一个随机值，用于客户端订阅
+~~~
 
-就这一个。它同时是三件事的钥匙：
+WebUI 使用 ADMIN_TOKEN 登录；订阅使用 /sub/<READ_TOKEN>。为每台机器在 WebUI 生成专用上报密钥；迁移期也可配置独立 REPORT_TOKEN。建议这些值互不相同。
 
-| 用途 | 怎么用 |
-|---|---|
-| 管理后台 | 打开 `https://<worker>/ui`，粘贴同一个 token |
-| 订阅 | `https://<worker>/sub/<TOKEN>`（`?format=clash` / `?format=singbox` 可选） |
-| 机器上报 | 请求头 `Authorization: Bearer <TOKEN>`，或每台机器用 WebUI“密钥”单独发的按机密钥 |
+旧 TOKEN 仍兼容 v1 管理、读取和上报，便于已有机队平滑升级；v2 只接受显式配置的 ADMIN_TOKEN。生产使用建议完成迁移后关闭旧 TOKEN。若暂时只有旧 TOKEN，不要先设置 ALLOW_LEGACY_TOKEN=0，否则旧凭据会失效。
 
-按机密钥是可选的：WebUI 机器行右侧“密钥”生成，Worker 只存它的 SHA-256，适合“某台机器只该写自己”的场景；不想管就全机队共用 `TOKEN`。
-`TOKEN` 不要设 `ALLOW_LEGACY_TOKEN=0`，否则这把唯一的钥匙也会失效（除非另配了独立密钥，见下面的进阶拆分）。
-
-#### 进阶：拆成三套独立凭据（可选）
-
-只有当你想“订阅泄露也不影响管理”“某台机器被入侵只影响自己”时才需要：
-
-| 密钥 | 能做什么 | 是否出现在订阅 URL |
+| 密钥 | 用途 | 是否出现在客户端订阅 URL |
 |---|---|---|
-| `ADMIN_TOKEN` | WebUI、增删机器、改节点、生成按机密钥 | 否 |
-| `READ_TOKEN` | 只读订阅（`/sub/...`） | 是（订阅 URL 的 token） |
-| 每机上报密钥 | 只能给授权的那台机器上报 | 否（放在上报请求头） |
-| `REPORT_TOKEN` | 可选：给所有机器上报 | 否 |
-| `TOKEN` | 兜底主密钥；设了 `ADMIN_TOKEN`/`READ_TOKEN` 后它们优先 | 是 |
+| ADMIN_TOKEN | 管理 WebUI、v1 管理接口和启用后的 v2 | 否 |
+| READ_TOKEN | 读取旧订阅入口 | 是 |
+| 每机上报密钥 | 只能给指定机器上报 | 否 |
+| REPORT_TOKEN | 可选的全机上报权限 | 否 |
+| TOKEN | 兼容期的 v1 共享权限 | 是 |
 
-拆分时三个值都要不同，并且只有在都配好之后才能把 `ALLOW_LEGACY_TOKEN` 设为 `0`。
+启用 v2 的步骤、API 示例、快照保留和回滚见 [v2.1.0 升级说明](./UPGRADE-v2.1.0.md)。
 
 #### `ALLOW_LEGACY_TOKEN` 在哪里设置
 
@@ -150,7 +141,7 @@ printf '%s' "$U" | pnpm exec wrangler secret put TOKEN      # 上报用，兼容
 pnpm exec wrangler secret delete TOKEN
 ```
 
-需要回滚时，删掉这个变量（或设为 `1`）即可恢复旧 token，无需改代码。
+需要回退凭据时，将该变量删掉或设为 `1`，并确认旧 `TOKEN` Secret 仍存在；如果已经删除，还需重新配置。KV 中的按机密钥轮换、吊销存在最终一致传播延迟。
 
 ### 3. 部署
 
@@ -197,7 +188,7 @@ Workers & Pages → 你的 Worker → Settings → Domains & Routes → Add Cust
 https://<worker>/ui
 ```
 
-首次打开输入访问密钥（`TOKEN`），只存在浏览器 `sessionStorage`，不再把凭据放进 URL。
+首次打开输入管理密钥（推荐 `ADMIN_TOKEN`，兼容旧 `TOKEN`），凭据只存在浏览器 `sessionStorage`。当前 WebUI 管理旧机器；v2 来源与流水线使用 [管理 API](./UPGRADE-v2.1.0.md)。
 旧路径 `/ui/<TOKEN>` 仍可用（要求有管理权限的密钥）。
 
 界面支持：
@@ -261,6 +252,9 @@ vmess://
 | `REPORT_TOKEN` | Secret | 否 | 全局上报密钥（迁移期用） |
 | `ALLOW_LEGACY_TOKEN` | Var | 否 | 默认 `1`；设为 `0` 后旧 `TOKEN` 完全失效 |
 | `TOKEN` | Secret | 否 | 旧版共享密钥，兼容用，建议迁移后删除 |
+| `ENABLE_V2` | Var | 否 | 恰好为 `1` 时启用 `/api/v2/*`，默认关闭 |
+| `SOURCE_ALLOWED_HOSTS` | Var | 否 | 远程来源 HTTPS 精确主机白名单，逗号分隔；缺省禁用远程抓取 |
+| `SUB_STORE_DATA` | KV binding | 否 | v2 独立存储；未绑定时使用 `SUBS` 的 `sw2:*` 前缀 |
 
 不需要 `PUBLIC_BASE_URL`；Worker 根路径返回的 `subscription_base` 来自当前请求的 `Origin`。
 
@@ -451,10 +445,10 @@ sub_machine='machine-a'
 
 ## 安全
 
-- `TOKEN`（以及可选拆分的 `ADMIN_TOKEN`/`READ_TOKEN`/按机密钥）都是 bearer secret，用 Secret 类型，不要提交到仓库；
-- 管理接口只接受 `ADMIN_TOKEN`；只读 token 读不了机器列表，也改不了节点；
-- 按机上报密钥的明文只在生成时返回一次，KV 里只有 SHA-256；泄露后点“密钥”重新生成即可（旧密钥立即失效）；
-- 订阅内容包含节点 UUID/密码，`READ_TOKEN` 必须不可猜；`READ_TOKEN` 泄露时轮换它，旧订阅 URL 立即失效；
+- `ADMIN_TOKEN`、`READ_TOKEN`、按机密钥和兼容 `TOKEN` 都是 bearer secret，用 Secret 类型，不要提交到仓库；
+- v2 只接受显式 `ADMIN_TOKEN`；v1 管理接口也兼容未关闭的旧 `TOKEN`。独立只读密钥读不了机器列表，也改不了节点；
+- 按机上报密钥的明文只在生成时返回一次，KV 里只有 SHA-256；泄露后点“密钥”重新生成即可（KV 最终一致传播后失效）；
+- 订阅内容包含节点 UUID/密码，`READ_TOKEN` 必须不可猜；`READ_TOKEN` 泄露时轮换它，旧订阅 URL 随部署生效而失效；
 - 读取与上报分离后，把 `READ_TOKEN` 交给客户端不会连带给出写入权限；
 - 完成迁移后设 `ALLOW_LEGACY_TOKEN=0`，旧 `TOKEN` 的读写权限一起关闭；
 - Worker 请求路径可能进日志，生产环境限制日志访问权限。
@@ -473,8 +467,9 @@ sub_machine='machine-a'
 pnpm install
 pnpm test                 # Node 内置测试
 pnpm dev --local --var ADMIN_TOKEN:admin-token --var READ_TOKEN:read-token
-pnpm run build:single     # 生成 worker.single.js
-pnpm exec wrangler deploy --dry-run --outdir dist
+pnpm run build:single     # 完整模块打包为 worker.single.js，同时生成 dist/build-manifest.json
+pnpm verify:runtime       # 本机 workerd，临时 KV，不使用生产绑定
+pnpm check                # Wrangler dry-run，不发布
 ```
 
 本地测试：
@@ -494,7 +489,11 @@ curl http://127.0.0.1:8787/sub/read-token
 ## 目录
 
 ```text
-src/index.js            Worker 源码
+src/index.js            v1 入口、解析与兼容逻辑
+src/v2.js               可选来源、流水线、产物管理 API
+src/pipeline.js         无 I/O 的纯函数操作
+src/source-fetch.js     受限远程来源抓取
+UPGRADE-v2.1.0.md        启用、API、限制和回滚
 worker.single.js        单文件构建产物（Dashboard 可直接粘贴）
 scripts/report.py       多机订阅上报工具
 scripts/build-single.mjs 生成单文件版本

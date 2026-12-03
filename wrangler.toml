@@ -7,6 +7,9 @@ name = "sub-worker"
 #   REPORT_TOKEN  可选：全局上报密钥
 #   TOKEN         可选：旧版共享密钥（兼容期），迁移完删掉并把 ALLOW_LEGACY_TOKEN 设为 "0"
 # 可选变量：ALLOW_LEGACY_TOKEN = "0"  彻底禁用旧 TOKEN
+# API v2 默认关闭，显式配置 [vars] ENABLE_V2 = "1" 开启，且必须有独立 ADMIN_TOKEN
+# 远程来源额外需要 SOURCE_ALLOWED_HOSTS = "feeds.example.com"（精确主机名，逗号分隔）
+# 可选独立 KV 绑定 SUB_STORE_DATA；缺省在 SUBS 中使用 sw2:*，详见 UPGRADE-v2.1.0.md
 main = "src/index.js"
 compatibility_date = "2026-10-21"
 workers_dev = true
