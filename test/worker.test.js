@@ -501,6 +501,36 @@ test("a reported machine stays listed even with no manual override", async () =>
   assert.equal(row.manual, false);
 });
 
+test("OTTO gets one Clash subscription mixing snell proxies with embedded otter links", async () => {
+  const env = makeEnv();
+  const otter = "otter://eyJzZXJ2ZXIiOiIxLjIuMy40OjI0NDQ0In0#www.apple.com";
+  await reportLinks(env, "phx", [
+    "PHX-AMD-Snell = snell, 129.146.251.243, 24443, psk=6f2f05d620608dd96840d2893b98d4d6, version=5, reuse=true, tfo=true",
+    otter,
+  ]);
+
+  // OTTO 的 UA 自动判成 Clash，并在同一份 YAML 里内嵌 otter://（块标量逐行可被 extract_uris 取到）。
+  const otto = await call(env, "GET", `/sub/phx/${READ}`, null, { "user-agent": "OTTO/1.6.0 (Windows)" });
+  assert.equal(otto.status, 200);
+  assert.match(otto.headers.get("content-type") || "", /yaml/);
+  const body = await otto.text();
+  assert.match(body, /type: snell/);
+  assert.match(body, /x-otter: \|/);
+  assert.ok(body.split("\n").some((line) => line.trim() === otter), "otter 链接必须整行可被提取");
+
+  // 普通 Clash 客户端不应看到 otter 块（避免未知字段与"节点数对不上"的困惑）。
+  const verge = await call(env, "GET", `/sub/phx/${READ}`, null, { "user-agent": "clash-verge/v2.4.6" });
+  const vergeBody = await verge.text();
+  assert.doesNotMatch(vergeBody, /x-otter/);
+  assert.equal(verge.headers.get("x-unsupported-nodes"), "1");
+
+  // 显式开关：?otter=1 给任意 Clash 客户端内嵌，?otter=off 强制关闭。
+  const forced = await call(env, "GET", `/sub/phx/${READ}?otter=1`, null, { "user-agent": "mihomo/1.19.34" });
+  assert.match(await forced.text(), /x-otter: \|/);
+  const off = await call(env, "GET", `/sub/phx/${READ}?otter=off`, null, { "user-agent": "OTTO/1.6.0" });
+  assert.doesNotMatch(await off.text(), /x-otter/);
+});
+
 test("snell lines from Surge-style managers are parsed for Clash and sing-box", async () => {
   const env = makeEnv();
   await reportLinks(env, "sgw", [

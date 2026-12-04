@@ -24,7 +24,7 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.1.4";
+const VERSION = "2.1.5";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -1102,6 +1102,9 @@ function formatOf(request) {
   if (u.searchParams.has("singbox") || u.searchParams.has("sing-box")) return "singbox";
   if (u.searchParams.has("b64") || u.searchParams.has("base64")) return "base64";
   const ua = (request.headers.get("User-Agent") || "").toLowerCase();
+  // OTTO 是基于 mihomo 的 Clash 客户端，额外用 otter-client 二级内核跑 otter:// 节点：
+  // 给它 Clash YAML，并把 otter 链接嵌进同一份订阅（见 toClash 的 embedOtter）。
+  if (ua.includes("otto")) return "clash";
   if (ua.includes("clash") || ua.includes("mihomo") || ua.includes("meta")) return "clash";
   if (ua.includes("sing-box") || ua.includes("singbox")) return "singbox";
   return "base64";
@@ -1149,7 +1152,13 @@ function subResponse(nodes, request, extraHeaders) {
   const headers = { ...corsHeaders(), "cache-control": "no-store, max-age=0", "profile-update-interval": "6", ...(extraHeaders || {}) };
   const caps = snellCaps(request);
   if (format === "clash") {
-    const built = toClash(nodes, caps);
+    const u = new URL(request.url);
+    const ua = (request.headers.get("User-Agent") || "").toLowerCase();
+    const otterOpt = (u.searchParams.get("otter") || "").toLowerCase();
+    // ?otter=off 可关掉内嵌（排查用）；OTTO 或显式 ?otter=1/embed 时内嵌。
+    const embedOtter = otterOpt === "off" || otterOpt === "0" ? false
+      : (ua.includes("otto") || otterOpt === "1" || otterOpt === "embed" || otterOpt === "on");
+    const built = toClash(nodes, caps, { embedOtter });
     return builtFormatResponse(format, built, headers, "text/yaml; charset=utf-8", nodes.length);
   }
   if (format === "singbox") {
@@ -1213,8 +1222,10 @@ function uniqueNodeName(value, used) {
   return name;
 }
 
-function toClash(nodes, caps) {
+function toClash(nodes, caps, opts) {
   const lines = ["mode: rule", "proxies:"];
+  const embedOtter = Boolean(opts && opts.embedOtter);
+  const otterLinks = [];
   const names = [];
   const unsupported = [];
   const usedNames = new Set();
@@ -1225,7 +1236,13 @@ function toClash(nodes, caps) {
     const displayName = displayNodeName(node, p);
     // otter 是 otter-proxy 私有协议，Clash/Mihomo 没有对应 type；进订阅会让整份配置
     // 校验失败，所以只保留在 base64/v2ray 目标的原始链接里。
-    if (p.kind === "otter") { unsupported.push(displayName); continue; }
+    if (p.kind === "otter") {
+      // Mihomo 没有 otter 出站类型，但 OTTO 会从订阅正文里提取 otter:// 并交给
+      // otter-client 二级内核。按需内嵌，普通 Clash 客户端仍然只看到 proxies。
+      if (embedOtter) otterLinks.push(String(node.link || "").trim());
+      else unsupported.push(displayName);
+      continue;
+    }
     if (p.network === "xhttp" || p.network === "xhttp-reality" || (p.kind === "vless" && p.mode && p.network === "xhttp")) {
       unsupported.push(displayName);
       continue;
@@ -1327,7 +1344,12 @@ function toClash(nodes, caps) {
   }
   if (!count) {
     // 空订阅也要给出合法配置，否则客户端会整份加载失败。
-    return { text: "mode: direct\nproxies: []\nrules:\n  - MATCH,DIRECT\n", unsupported, count };
+    const emptyLines = ["mode: direct", "proxies: []", "rules:", "  - MATCH,DIRECT"];
+    if (embedOtter && otterLinks.length) {
+      emptyLines.push("x-otter: |");
+      for (const link of otterLinks) emptyLines.push(`  ${link}`);
+    }
+    return { text: emptyLines.join("\n") + "\n", unsupported, count };
   }
   // Clash Verge / Mihomo 的"代理"页只展示 proxy-groups，没有组就显示"未获取到代理信息"。
   lines.push("proxy-groups:");
@@ -1344,6 +1366,13 @@ function toClash(nodes, caps) {
   for (const name of names) lines.push(`      - ${yamlString(name)}`);
   lines.push("rules:");
   lines.push("  - MATCH,PROXY");
+  if (embedOtter && otterLinks.length) {
+    // 用块标量把 otter 链接逐行放进 YAML：整份仍是合法 YAML（serde_yaml 可解析），
+    // 而 OTTO 的 extract_uris 是按行 trim 后取含 "://" 的行，能原样拿到 otter://。
+    // 普通 mihomo 忽略未知顶层键，不影响 proxies 生效。
+    lines.push("x-otter: |");
+    for (const link of otterLinks) lines.push(`  ${link}`);
+  }
   return { text: lines.join("\n") + "\n", unsupported, count };
 }
 
