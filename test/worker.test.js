@@ -509,15 +509,16 @@ test("snell lines from Surge-style managers are parsed for Clash and sing-box", 
     "PHX-AMD-Snell = snell, 129.146.251.243, 24444, psk=6f2f05d620608dd96840d2893b98d4d6, version=6, reuse=true, tfo=true",
   ]);
 
-  // Mihomo 版本未知时保守到 v5：v6 跳过，并如实标注跳过数量。
-  const clash = await call(env, "GET", `/sub/sgw/${READ}?format=clash`);
+  // UA 不带内核版本（Clash Verge 等外壳）：默认按新内核处理，v6 也要输出，
+  // 否则只含 v6 节点的订阅会整份 501。
+  const clash = await call(env, "GET", `/sub/sgw/${READ}?format=clash`, null, { "user-agent": "clash-verge/v2.4.6" });
   assert.equal(clash.status, 200);
   const yaml = await clash.text();
   assert.match(yaml, /type: snell/);
   assert.match(yaml, /psk: "abcdef0123456789"/);
-  assert.match(yaml, /version: 5/);
-  assert.doesNotMatch(yaml, /24444/);
-  assert.equal(clash.headers.get("x-unsupported-nodes"), "1");
+  assert.match(yaml, /version: 6/);
+  assert.match(yaml, /24444/);
+  assert.equal(clash.headers.get("x-unsupported-nodes"), null);
 
   // 显式放开后 v6 一起输出（调用方已确认内核 >= 1.19.34）。
   const clashAll = await call(env, "GET", `/sub/sgw/${READ}?format=clash&snell=all`, null, { "user-agent": "clash-verge/v2.4.6" });
@@ -526,8 +527,11 @@ test("snell lines from Surge-style managers are parsed for Clash and sing-box", 
   assert.equal(clashAll.headers.get("x-unsupported-nodes"), null);
 
   // 客户端不支持时按 UA 判断：mihomo/1.19.33 只给 v5，1.19.34 才给 v6。
-  const oldCore = await call(env, "GET", `/sub/sgw/${READ}?format=clash`, null, { "user-agent": "mihomo/1.19.33" });
-  assert.doesNotMatch(await oldCore.text(), /24444/);
+  // 旧内核要显式 ?snell=5 才降级（UA 里的 mihomo 版本仍会被识别为可用 v6 的保守依据）。
+  const v5only = await call(env, "GET", `/sub/sgw/${READ}?format=clash&snell=5`, null, { "user-agent": "mihomo/1.19.33" });
+  const v5text = await v5only.text();
+  assert.doesNotMatch(v5text, /24444/);
+  assert.match(v5text, /version: 5/);
   const newCore = await call(env, "GET", `/sub/sgw/${READ}?format=clash`, null, { "user-agent": "mihomo/1.19.34" });
   assert.match(await newCore.text(), /24444/);
 

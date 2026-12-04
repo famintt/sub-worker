@@ -110,6 +110,14 @@ function expectSub(response, text, contentType = "text/plain; charset=utf-8", ex
 }
 const singleHeaders = (machine, timestamp = REPORTED_AT) => ({ "x-machine": machine, "x-updated-at": timestamp });
 const mergedHeaders = (machines, nodes, manual = 0, order = "") => ({ "x-machines": String(machines), "x-nodes": String(nodes), "x-manual-machines": String(manual), "x-machine-order": order });
+
+// 跨机器同名节点（AUTO 被 old 与 legacy-empty 同时上报）在合并订阅里会加机器前缀，
+// 否则 Clash 只能靠 "(2)" 后缀区分；这里复算期望值。
+function withMachineTag(link, tag) {
+  const hash = link.indexOf("#");
+  return (hash >= 0 ? link.slice(0, hash) : link) + "#" + tag + "-" + link.slice(hash + 1);
+}
+
 const reportOptions = (token, link = AUTO) => ({ method: "POST", token, body: b64(link) });
 const putOptions = (nodes) => ({ method: "PUT", token: ADMIN, body: JSON.stringify({ nodes }), headers: { "content-type": "application/json" } });
 
@@ -260,7 +268,7 @@ compatibility("legacy sub: snapshots and manual records remain readable with mod
   expectSub(await request("/sub/v2/" + READ), b64(LATEST), undefined, singleHeaders("v2"));
   expectSub(await request("/sub/legacy-manual/" + READ), b64(MANUAL), undefined, singleHeaders("legacy-manual", MANUAL_AT));
   expectSub(await request("/sub/legacy-empty/" + READ), b64(AUTO), undefined, singleHeaders("legacy-empty"));
-  expectSub(await request("/sub/all/" + READ), b64([AUTO, LATEST, MANUAL, AUTO].join("\n")), undefined, mergedHeaders(4, 4, 1, "old,v2,legacy-manual,legacy-empty"));
+  expectSub(await request("/sub/all/" + READ), b64([withMachineTag(AUTO, "OLD"), LATEST, MANUAL, withMachineTag(AUTO, "LEGACY-EMPTY")].join("\n")), undefined, mergedHeaders(4, 4, 1, "old,v2,legacy-manual,legacy-empty"));
   const list = JSON.parse((await request("/api/v1/machines", { token: ADMIN })).text);
   assert.deepEqual(list.machines.map(({ machine, manual, nodes }) => ({ machine, manual, nodes })), [
     { machine: "old", manual: false, nodes: 1 }, { machine: "v2", manual: false, nodes: 1 },
