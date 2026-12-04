@@ -24,7 +24,7 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.1.1";
+const VERSION = "2.1.4";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -1096,6 +1096,8 @@ function formatOf(request) {
   if (raw === "clash" || raw === "mihomo" || raw === "yaml") return "clash";
   if (raw === "singbox" || raw === "sing-box" || raw === "json") return "singbox";
   if (raw === "base64" || raw === "b64" || raw === "uri" || raw === "v2rayn") return "base64";
+  // links：纯文本逐行原始链接（Surge 的 snell 行 + otter:// + 标准 URI），供手动导入
+  if (raw === "links" || raw === "text" || raw === "raw") return "links";
   if (u.searchParams.has("clash")) return "clash";
   if (u.searchParams.has("singbox") || u.searchParams.has("sing-box")) return "singbox";
   if (u.searchParams.has("b64") || u.searchParams.has("base64")) return "base64";
@@ -1128,10 +1130,9 @@ function snellCaps(request) {
   const ua = (request.headers.get("User-Agent") || "").toLowerCase();
   const grab = (re) => { const m = re.exec(ua); return m ? m[1] : ""; };
   const singbox = grab(/sing-?box\/v?([0-9][0-9.]*)/);
-  // Clash/Mihomo：v6 只在 mihomo >= 1.19.34 可解析，但 UA 里往往没有内核版本
-  // （Clash Verge / Clash Meta 外壳）。默认按 v6 输出，否则“只有 v6 节点”的订阅
-  // 会被裁成空列表甚至 501，整份订阅都不可用；确实跑旧内核时用 ?snell=5 降级。
-  let clashSnellMax = 6;
+  // 默认按 v5 输出：v6 需要 Mihomo >= 1.19.34，旧内核遇到 "snell version error: 6"
+  // 会让整份配置校验失败（订阅直接不可用）。要 v6 显式加 ?snell=6（或 all 配合新内核）。
+  let clashSnellMax = 5;
   let singboxSnellMax = singbox ? (versionAtLeast(singbox, "1.14.0") ? 6 : 0) : 0;
   if (opt === "5") {
     clashSnellMax = 5;
@@ -1155,8 +1156,22 @@ function subResponse(nodes, request, extraHeaders) {
     const built = toSingbox(nodes, caps);
     return builtFormatResponse(format, built, headers, "application/json; charset=utf-8", nodes.length);
   }
-  // base64 是 v2ray 系格式，只保留真正的 URI 节点；Surge 的 snell 行留给 Clash/Mihomo。
-  const uriNodes = nodes.filter((n) => String(n.link || "").includes("://"));
+  if (format === "links") {
+    // 原样输出所有链接行：Surge 的 snell 行、otter:// 邀请链接、标准节点 URI。
+    // 客户端不支持的行会被它自己忽略，这里不做裁剪，便于手动分发。
+    const lines = nodes.map((n) => String(n.link || "").trim()).filter(Boolean);
+    return new Response(lines.join("\n") + (lines.length ? "\n" : ""), { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  }
+  // base64 是 v2ray 系格式（v2rayN/Shadowrocket 等），只能装标准 URI：
+  // Surge 的 snell 行和 otter:// 会让解析器把整份订阅当成一个坏节点（v2rayN 会显示
+  // 一条 Custom、端口 0），所以默认剔除；需要 otter 链接时显式加 ?otter=1。
+  const withOtter = request && new URL(request.url).searchParams.get("otter") === "1";
+  const uriNodes = nodes.filter((n) => {
+    const link = String(n.link || "");
+    if (!link.includes("://")) return false;
+    if (/^otter:\/\//i.test(link)) return withOtter;
+    return true;
+  });
   return new Response(encodeBase64(uriNodes.map((n) => n.link).join("\n")), { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
 }
 

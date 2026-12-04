@@ -16,7 +16,7 @@ const request = (path, body, token = "runtime-test-admin") => mf.dispatchFetch("
 try {
   const health = await request("/health");
   assert.equal(health.status, 200);
-  assert.equal((await health.json()).version, "2.1.2");
+  assert.equal((await health.json()).version, "2.1.4");
   assert.equal((await request("/api/v2/status", undefined, "runtime-test-reader")).status, 401);
   const created = await request("/api/v2/sources", { name: "Runtime", type: "inline", nodes: ["trojan://runtime-pass@192.0.2.15:443?sni=tls.example#%E8%8A%82%E7%82%B9"] });
   assert.equal(created.status, 201);
