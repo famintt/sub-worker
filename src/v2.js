@@ -13,6 +13,26 @@ const ARTIFACT_TTL = 7 * 24 * 60 * 60;
 const ID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+async function mapLimit(items, limit, fn) {
+  const length = items.length;
+  if (!length) return [];
+  const out = new Array(length);
+  let next = 0;
+  const workers = Math.min(limit > 0 ? limit : 8, length);
+  async function run() {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= length) return;
+      out[index] = await fn(items[index], index);
+    }
+  }
+  const tasks = [];
+  for (let i = 0; i < workers; i += 1) tasks.push(run());
+  await Promise.all(tasks);
+  return out;
+}
 const HEADERS = {
   "content-type": "application/json; charset=utf-8",
   "cache-control": "no-store, max-age=0",
@@ -87,7 +107,7 @@ async function list(kv, kind, url) {
   if (cursor && cursor.length > 2048) fail(400, "invalid_cursor");
   // Bound each request to one KV page; do not enumerate all tenant records.
   const page = await kv.list({ prefix: PREFIX + kind + ":", limit: Number(rawLimit), ...(cursor ? { cursor } : {}) });
-  const records = await Promise.all(page.keys.map((key) => kv.get(key.name, { type: "json" })));
+  const records = await mapLimit(page.keys, 8, (key) => kv.get(key.name, { type: "json" }));
   const items = records.filter((r) => r && r.schema_version === SCHEMA && !r.deleted_at).map(metadata);
   return reply({ ok: true, items, cursor: page.list_complete ? null : page.cursor, consistency: "eventual" });
 }
@@ -168,7 +188,11 @@ async function pipelineRecord(data, kv, old) {
   object(data, ["name", "source_ids", "operators"]);
   const record = { name: label(data.name), source_ids: sourceIds(data.source_ids), operators: data.operators ?? [] };
   applyPipeline([], record.operators); // Validate operators even if sources are empty.
-  for (const key of record.source_ids) await get(kv, "source", key);
+  const checks = await mapLimit(record.source_ids, 8, async (key) => {
+    try { await get(kv, "source", key); return null; }
+    catch (error) { return error; }
+  });
+  for (const error of checks) if (error) throw error;
   const now = new Date().toISOString();
   return { ...record, schema_version: SCHEMA, id: old?.id || crypto.randomUUID(), created_at: old?.created_at || now, updated_at: now };
 }
@@ -186,11 +210,14 @@ function outputNodes(nodes) {
       // Do not alter VMess transport fields. Only update the display name.
       try {
         const body = node.link.slice(8).split("#")[0].replace(/-/g, "+").replace(/_/g, "/");
-        const parsed = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(body), (c) => c.charCodeAt(0))));
+        const parsed = JSON.parse(decoder.decode(Uint8Array.from(atob(body), (c) => c.charCodeAt(0))));
         parsed.ps = node.name;
-        let binary = "";
-        for (const b of encoder.encode(JSON.stringify(parsed))) binary += String.fromCharCode(b);
-        return { ...node, link: "vmess://" + btoa(binary) };
+        const encoded = encoder.encode(JSON.stringify(parsed));
+        let outB64 = "";
+        for (let i = 0; i < encoded.length; i += 0x6000) {
+          outB64 += btoa(String.fromCharCode.apply(null, encoded.subarray(i, Math.min(i + 0x6000, encoded.length))));
+        }
+        return { ...node, link: "vmess://" + outB64 };
       } catch { fail(422, "invalid_vmess_link"); }
     }
     return { ...node, link: renamedLink(node) };
@@ -209,10 +236,18 @@ async function compose(data, request, env, kv, deps) {
   }
   const format = data.format ?? "base64";
   if (!["base64", "clash", "singbox"].includes(format)) fail(422, "invalid_format");
+  const sourceResults = await mapLimit(config.source_ids, 8, async (key) => {
+    try {
+      const source = await get(kv, "source", key);
+      return { ok: true, nodes: await sourceNodes(source, env, kv, deps) };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  });
   let nodes = [];
-  for (const key of config.source_ids) {
-    const source = await get(kv, "source", key);
-    nodes.push(...await sourceNodes(source, env, kv, deps));
+  for (const result of sourceResults) {
+    if (!result.ok) throw result.error;
+    nodes.push(...result.nodes);
     if (nodes.length > MAX_NODES) fail(413, "combined_node_limit");
   }
   nodes = outputNodes(applyPipeline(nodes, config.operators));

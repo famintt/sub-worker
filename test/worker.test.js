@@ -606,3 +606,84 @@ test("malformed snell lines are ignored instead of breaking the report", async (
   assert.match(clash, /type: vless/);
   assert.doesNotMatch(clash, /type: snell/);
 });
+
+test("low-consumption KV budget: single list and minimal reads/writes", async () => {
+  const env = makeEnv({ REPORT_TOKEN: "global-report" });
+  for (let i = 0; i < 10; i++) {
+    const name = `m-${String(i).padStart(2, "0")}`;
+    await reportLinks(env, name, [`trojan://pw${i}@192.0.2.${i + 1}:443?sni=n${i}.example#Node-${i}`]);
+  }
+  // 2 machines have manual overrides, 3 machines have tokens
+  for (const name of ["m-00", "m-01"]) {
+    await call(env, "PUT", `/api/v1/nodes/${name}`, JSON.stringify({
+      nodes: [{ link: `trojan://manual@192.0.2.99:443?sni=man.example#Man-${name}` }],
+    }), { ...admin, "content-type": "application/json" });
+  }
+  for (const name of ["m-00", "m-02", "m-03"]) {
+    await call(env, "POST", `/api/v1/machines/${name}/token`, null, admin);
+  }
+  const order = Array.from({ length: 10 }, (_, i) => `m-${String(i).padStart(2, "0")}`);
+  await call(env, "PUT", "/api/v1/machines/order", JSON.stringify({ machines: order }), { ...admin, "content-type": "application/json" });
+
+  // Instrument KV counters
+  const stats = { list: 0, get: 0, put: 0, delete: 0, getKeys: [] };
+  const origList = env.SUBS.list.bind(env.SUBS);
+  const origGet = env.SUBS.get.bind(env.SUBS);
+  const origPut = env.SUBS.put.bind(env.SUBS);
+  const origDel = env.SUBS.delete.bind(env.SUBS);
+  env.SUBS.list = async (...a) => { stats.list++; return origList(...a); };
+  env.SUBS.get = async (k, ...a) => { stats.get++; stats.getKeys.push(k); return origGet(k, ...a); };
+  env.SUBS.put = async (...a) => { stats.put++; return origPut(...a); };
+  env.SUBS.delete = async (...a) => { stats.delete++; return origDel(...a); };
+  const resetStats = () => { stats.list = 0; stats.get = 0; stats.put = 0; stats.delete = 0; stats.getKeys = []; };
+
+  // 1) GET /api/v1/machines: 1 list + 1 meta:machine_order + 10 reports + 2 manuals = 13 gets, 0 tokenhash/sub misses
+  resetStats();
+  const listRes = await call(env, "GET", "/api/v1/machines", null, admin);
+  assert.equal(listRes.status, 200);
+  const listBody = await listRes.json();
+  assert.equal(listBody.count, 10);
+  assert.equal(listBody.machines.filter((m) => m.has_token).length, 3);
+  assert.equal(listBody.machines.filter((m) => m.manual).length, 2);
+  assert.equal(stats.list, 1, "listMachines must use a single KV list");
+  assert.equal(stats.get, 13, "listMachines must skip missing manual/sub/tokenhash keys");
+  assert.ok(!stats.getKeys.some((k) => k.startsWith("tokenhash:") || k.startsWith("sub:")));
+
+  // 2) GET /sub/all/:token: 1 list + 1 meta:machine_order + 2 manuals + 8 reports = 11 gets (skips report for manual machines!)
+  resetStats();
+  const allRes = await call(env, "GET", `/sub/all/${READ}`);
+  assert.equal(allRes.status, 200);
+  assert.equal(unb64(await allRes.text()).split("\n").filter(Boolean).length, 10);
+  assert.equal(stats.list, 1, "getAll must use a single KV list");
+  assert.equal(stats.get, 11, "getAll must skip report:<m> when manual:<m> is non-empty");
+  assert.ok(!stats.getKeys.includes("report:m-00") && !stats.getKeys.includes("report:m-01"));
+
+  // 3) PUT /api/v1/machines/order with unchanged order skips KV put
+  resetStats();
+  const orderRes = await call(env, "PUT", "/api/v1/machines/order", JSON.stringify({ machines: order }), { ...admin, "content-type": "application/json" });
+  assert.equal(orderRes.status, 200);
+  assert.equal(stats.put, 0, "unchanged machine order must not burn KV write quota");
+
+  // 4) POST /api/v1/report/:machine with static REPORT_TOKEN and unchanged content skips tokenhash get and KV put
+  resetStats();
+  const repRes = await call(env, "POST", "/api/v1/report/m-05", b64("trojan://pw5@192.0.2.6:443?sni=n5.example#Node-5"), { authorization: "Bearer global-report" });
+  assert.equal(repRes.status, 200);
+  assert.equal((await repRes.json()).changed, false);
+  assert.equal(stats.put, 0);
+  assert.ok(!stats.getKeys.includes("tokenhash:m-05"), "static REPORT_TOKEN must avoid KV tokenhash lookup");
+});
+
+test("chunked base64 encoding handles large multi-chunk Unicode subscriptions cleanly", async () => {
+  const env = makeEnv();
+  // > 30KB of UTF-8 links (> 0x6000 B64_CHUNK)
+  const manyLinks = Array.from({ length: 300 }, (_, i) =>
+    `vless://11111111-2222-3333-4444-${String(i).padStart(12, "0")}@192.0.2.${(i % 250) + 1}:443?security=tls&type=ws&path=%2Fws%2F${i}&sni=node-${i}.example.com#节点-${i}-高速线路`
+  );
+  const res = await reportLinks(env, "big", manyLinks);
+  assert.equal(res.status, 200);
+  const sub = await call(env, "GET", `/sub/big/${READ}`);
+  assert.equal(sub.status, 200);
+  const decoded = unb64(await sub.text()).split("\n").filter(Boolean);
+  assert.equal(decoded.length, 300);
+  assert.ok(decoded.some((l) => l.includes("#节点-299-高速线路")));
+});
