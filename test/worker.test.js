@@ -260,12 +260,12 @@ test("duplicate and blank names are made unique and readable", async () => {
 
 test("pinSHA256 is preserved for Clash and refused for sing-box", async () => {
   const env = makeEnv();
-  const pinned = "anytls://pw@6.6.6.6:443?sni=f.example&pinSHA256=AB:CD:EF:01&insecure=1#Pinned";
+  const pinned = "anytls://pw@6.6.6.6:443?sni=f.example&pinSHA256=" + "AB:CD:EF:01:".repeat(8).slice(0, -1) + "&insecure=1#Pinned";
   await reportLinks(env, "sgw", [pinned]);
   const clash = await call(env, "GET", `/sub/sgw/${READ}?format=clash`);
   assert.equal(clash.status, 200);
   const yaml = await clash.text();
-  assert.match(yaml, /fingerprint: "abcdef01"/);
+  assert.ok(yaml.includes('fingerprint: "' + "abcdef01".repeat(8) + '"'));
   assert.match(yaml, /skip-cert-verify: true/);
   const sb = await call(env, "GET", `/sub/sgw/${READ}?format=singbox`);
   assert.equal(sb.status, 501);

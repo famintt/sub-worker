@@ -11,7 +11,7 @@ const MAX_SOURCES = 16;
 const MAX_LINK = 8192;
 const ARTIFACT_TTL = 7 * 24 * 60 * 60;
 const ID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MACHINE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 async function mapLimit(items, limit, fn) {

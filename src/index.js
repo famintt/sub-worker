@@ -1,7 +1,7 @@
 import { handleV2 } from "./v2.js";
 
 /**
- * sub-worker v2.2.0
+ * sub-worker v2.3.0
  *
  * 固定订阅入口 + 多机器自动上报 + WebUI 机器/节点管理 + 客户端格式适配
  *
@@ -24,16 +24,18 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
-const MACHINE_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MACHINE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const B64_CHUNK = 0x6000; // 24576 bytes: multiple of 3 & stack-safe for apply()
 const LINK_PARSE_CACHE = new Map();
 const LINK_PARSE_CACHE_MAX = 2048;
+const LINK_PARSE_CACHE_CHARS_MAX = 512 * 1024;
+let linkParseCacheChars = 0;
 const HAS_OWN = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 function cachedParseLink(link) {
@@ -42,11 +44,14 @@ function cachedParseLink(link) {
   const hit = LINK_PARSE_CACHE.get(key);
   if (hit !== undefined) return hit;
   const parsed = parseLink(key);
-  if (LINK_PARSE_CACHE.size >= LINK_PARSE_CACHE_MAX) {
+  while (LINK_PARSE_CACHE.size >= LINK_PARSE_CACHE_MAX || linkParseCacheChars + key.length > LINK_PARSE_CACHE_CHARS_MAX) {
     const first = LINK_PARSE_CACHE.keys().next().value;
-    if (first !== undefined) LINK_PARSE_CACHE.delete(first);
+    if (first === undefined) break;
+    LINK_PARSE_CACHE.delete(first);
+    linkParseCacheChars -= first.length;
   }
   LINK_PARSE_CACHE.set(key, parsed);
+  linkParseCacheChars += key.length;
   return parsed;
 }
 
@@ -301,7 +306,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
     <div class="brand">
       <span class="logo"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2"/><path d="M12 7.2v4.2M10.3 13.1l-3.5 3.5M13.7 13.1l3.5 3.5"/></svg></span>
       <span class="btitle">sub-worker</span>
-      <span class="ver" id="version">v2.2.0</span>
+      <span class="ver" id="version">v2.3.0</span>
     </div>
     <div class="stats">
       <span class="pill"><b id="stat-machines">0</b> 机器</span>
@@ -458,7 +463,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
     <div class="mdl-body">
       <label class="lbl" for="new-machine">机器名</label>
       <input id="new-machine" type="text" autocomplete="off" spellcheck="false" placeholder="例如 hk-opt-01">
-      <div class="hint">只允许小写字母、数字和连字符，需以字母或数字开头，最长 64 个字符。</div>
+      <div class="hint">只允许小写字母、数字、连字符和下划线，需以字母或数字开头，最长 64 个字符。</div>
       <label class="lbl" for="new-links">初始节点链接（可选，每行一个）</label>
       <textarea id="new-links" spellcheck="false" placeholder="vless://…&#10;hysteria2://…&#10;ss://…"></textarea>
     </div>
@@ -1299,8 +1304,8 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
   /* ---------------- create / delete ---------------- */
   function doCreate() {
     var name = ($("new-machine").value || "").trim().toLowerCase();
-    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
-      toast("机器名只能用小写字母、数字和连字符，并以字母或数字开头", "err");
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) {
+      toast("机器名只能用小写字母、数字、连字符和下划线，并以字母或数字开头", "err");
       return;
     }
     if (findMachine(name)) { toast("机器 " + name + " 已存在", "err"); return; }
@@ -1811,11 +1816,13 @@ export default {
         name: "sub-worker",
         version: VERSION,
         subscription_base: baseUrl(request),
-        formats: ["base64", "clash", "singbox"],
+        formats: ["base64", "clash", "singbox", "links"],
         ui: "/ui",
         roles: ["admin", "read", "report(per-machine)"],
         endpoints: [
           "POST /api/v1/report/:machine",
+          "DELETE /api/v1/report/:machine",
+          "GET /api/v1/capabilities",
           "GET /sub/:machine/:token",
           "GET /sub/all/:token",
           "GET /sub/:token",
@@ -1841,9 +1848,23 @@ export default {
       return html(UI_HTML);
     }
 
+    if (path === "/api/v1/capabilities") {
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      return json({
+        ok: true, version: VERSION, report_contract: "v1",
+        machine_pattern: MACHINE_RE.source,
+        formats: ["base64", "links", "clash", "singbox"],
+        limits: { body_bytes: MAX_BODY, nodes: MAX_NODES, link_characters: MAX_LINK },
+        permissions: { read_scope: "all-machines", report_scope: "per-machine-or-global", separate_read_token: true },
+        report: { encoding: "base64", hash: "sha256-of-base64-without-whitespace", duplicate_nodes: "omitted", manual_true: "saved-but-manual-override-active", clear_method: "DELETE" },
+        conversion: { xhttp: "raw-or-base64", certificate_pin: { clash: true, singbox: false }, snell: "client-capability-gated", otter: "raw-or-explicit-embed" },
+      });
+    }
+
     let m = path.match(/^\/api\/v1\/report\/([^/]+)$/);
     if (m) {
-      if (request.method !== "POST") return methodNotAllowed("POST");
+      if (request.method === "DELETE") return clearReport(request, env, decodeURIComponent(m[1]));
+      if (request.method !== "POST") return methodNotAllowed("POST, DELETE");
       return report(request, env, decodeURIComponent(m[1]));
     }
 
@@ -1974,10 +1995,11 @@ async function listAllKeys(env, prefix = "") {
     if (cursor) opts.cursor = cursor;
     const res = await env.SUBS.list(opts);
     for (const key of res.keys) out.push(key.name);
-    if (res.list_complete || !res.cursor) break;
+    if (res.list_complete) return out;
+    if (!res.cursor) return null;
     cursor = res.cursor;
   }
-  return out;
+  return null;
 }
 
 async function mapLimit(items, limit, fn) {
@@ -2007,6 +2029,7 @@ async function loadMachineIndex(env, options = {}) {
     getMachineOrder(env),
     listAllKeys(env, ""),
   ]);
+  if (!allKeys) return null;
   const names = new Set();
   const report = new Set();
   const manual = new Set();
@@ -2216,6 +2239,30 @@ async function report(request, env, machine) {
   return json({ ok: true, changed: true, machine, bytes: content.length, hash, nodes: derivedCount, manual: Boolean(manual), updated_at: updatedAt });
 }
 
+async function clearReport(request, env, machine) {
+  if (!MACHINE_RE.test(machine)) return json({ ok: false, error: "invalid machine name" }, 400);
+  if (!(await reportAllowed(env, request, machine))) return unauthorized();
+  const [old, rawManual] = await Promise.all([
+    env.SUBS.get("report:" + machine, { type: "json" }),
+    env.SUBS.get("manual:" + machine, { type: "json" }),
+  ]);
+  let manual = rawManual && Array.isArray(rawManual.nodes) ? (rawManual.nodes.length ? rawManual : null) : null;
+  // Preserve legacy manual content before publishing an empty automatic snapshot.
+  if (!old && !(rawManual && Array.isArray(rawManual.nodes))) {
+    const legacy = await env.SUBS.get("sub:" + machine, { type: "json" });
+    manual = legacyManualOf(legacyFromSub(machine, legacy), machine);
+    if (manual) await env.SUBS.put("manual:" + machine, JSON.stringify(manual));
+  }
+  const changed = !old || old.content !== "";
+  const hash = await sha256Hex("");
+  const updatedAt = changed ? new Date().toISOString() : old.updated_at;
+  if (changed) {
+    // A tombstone prevents fallback to old sub:<machine> data. No token/manual/order is deleted.
+    await env.SUBS.put("report:" + machine, JSON.stringify({ machine, content: "", hash, bytes: 0, updated_at: updatedAt }));
+  }
+  return json({ ok: true, saved: true, cleared: true, changed, machine, hash, manual: Boolean(manual), effective: manual ? "manual" : "report", updated_at: updatedAt });
+}
+
 async function getOne(env, machine, token, request) {
   if (!readTokens(env).length) return missingConfig("READ_TOKEN");
   if (!isReaderToken(token, env)) return unauthorized();
@@ -2294,6 +2341,7 @@ async function getAll(env, token, request) {
   if (!readTokens(env).length) return missingConfig("READ_TOKEN");
   if (!isReaderToken(token, env)) return unauthorized();
   const index = await loadMachineIndex(env);
+  if (!index) return json({ ok: false, error: "machine index pagination incomplete" }, 503);
   const order = index.order;
   const rank = new Map(order.map((m, i) => [m, i]));
 
@@ -2498,6 +2546,7 @@ async function revokeMachineToken(env, machine) {
 
 async function listMachines(env) {
   const index = await loadMachineIndex(env, { tokenhash: true });
+  if (!index) return json({ ok: false, error: "machine index pagination incomplete" }, 503);
   const order = index.order;
   const rank = new Map(order.map((m, i) => [m, i]));
 
@@ -2636,7 +2685,7 @@ const ISO3_TO_ALPHA2 = {
 const MACHINE_ALIASES = { PHX: "US", FRA: "FR", DXB: "AE", AMS: "NL", TKY: "JP", OSA: "JP", SIN: "SG", HKG: "HK", SFO: "US", SJC: "US", LAX: "US", NYC: "US" };
 
 function countryCodeOf(machine) {
-  const first = String(machine || "").toLowerCase().split("-")[0].toUpperCase();
+  const first = String(machine || "").toLowerCase().split(/[-_]/)[0].toUpperCase();
   if (!first) return "";
   if (first === "UK") return "GB";
   if (first === "EL") return "GR";
@@ -2720,7 +2769,7 @@ function decodeSafe(text) {
 function parseSnellLine(line) {
   const m = /^\s*([^=]+?)\s*=\s*snell\s*,\s*([^,\s]+)\s*,\s*(\d{1,5})\s*(?:,(.*))?$/i.exec(String(line || ""));
   if (!m) return null;
-  const server = m[2];
+  const server = addressHost(m[2]);
   const port = Number(m[3]);
   if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   const opts = {};
@@ -2738,6 +2787,22 @@ function parseSnellLine(line) {
 
 function safeDecode(value) {
   try { return decodeURIComponent(value || ""); } catch { return value || ""; }
+}
+
+function addressHost(host) {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
+// pcs and pinSHA256 both mean certificate SHA-256, never SPKI/public-key SHA-256.
+// Keep invalid pins visible to converters; raw/base64 must retain the original link.
+function certificatePin(params) {
+  const values = ["pcs", "pinSHA256"].flatMap((key) => params.getAll(key));
+  if (!values.length) return { pin: "", invalidPin: false };
+  const normalized = values.map((value) => value.replace(/:/g, "").toLowerCase());
+  if (normalized.some((value) => !/^[0-9a-f]{64}$/.test(value)) || new Set(normalized).size !== 1) {
+    return { pin: "", invalidPin: true };
+  }
+  return { pin: normalized[0], invalidPin: false };
 }
 
 // otter:// 是 otter-proxy 的自定义邀请链接（base64url JSON）。Clash/sing-box 都没有
@@ -2769,14 +2834,14 @@ function parseLink(link) {
     const kind = u.protocol.replace(/:$/, "").toLowerCase();
     const q = u.searchParams;
     const port = Number(u.port || 443);
-    const server = u.hostname;
+    const server = addressHost(u.hostname);
     if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
     const fragment = safeDecode(u.hash.slice(1));
     const base = {
       kind, server, port,
       name: fragment || `${kind.toUpperCase()}-${server}`,
       insecure: hasInsecureFlag(q),
-      pin: (q.get("pinSHA256") || "").replace(/[^0-9a-fA-F]/g, "").toLowerCase(),
+      ...certificatePin(q),
     };
     if (kind === "vless") {
       const security = (q.get("security") || "").toLowerCase();
@@ -2795,6 +2860,7 @@ function parseLink(link) {
         pbk: q.get("pbk") || "",
         sid: q.get("sid") || "",
         fp: q.get("fp") || "chrome",
+        packetEncoding: q.get("packetEncoding") || "",
       };
     }
     if (kind === "anytls") return { ...base, password: safeDecode(u.username), tls: true, sni: q.get("sni") || "" };
@@ -2903,9 +2969,10 @@ function snellCaps(request, url) {
   const ua = (request.headers.get("User-Agent") || "").toLowerCase();
   const grab = (re) => { const m = re.exec(ua); return m ? m[1] : ""; };
   const singbox = grab(/sing-?box\/v?([0-9][0-9.]*)/);
-  // 默认按 v5 输出：v6 需要 Mihomo >= 1.19.34，旧内核遇到 "snell version error: 6"
-  // 会让整份配置校验失败（订阅直接不可用）。要 v6 显式加 ?snell=6（或 all 配合新内核）。
-  let clashSnellMax = 5;
+  const mihomo = grab(/mihomo\/v?([0-9][0-9.]*)/);
+  // Only a core version identifies v6 support; frontend versions are not core versions.
+  // Unknown/older clients retain the v5 ceiling unless explicitly opted in.
+  let clashSnellMax = versionAtLeast(mihomo, "1.19.34") ? 6 : 5;
   let singboxSnellMax = singbox ? (versionAtLeast(singbox, "1.14.0") ? 6 : 0) : 0;
   if (opt === "5") {
     clashSnellMax = 5;
@@ -2959,7 +3026,7 @@ function subResponse(nodes, request, extraHeaders) {
 // 所以只有"一个可表达的节点都没有"时才是错误；跳过不等于降级，不会削弱任何节点。
 function builtFormatResponse(format, built, headers, contentType, total) {
   // 机器本来就没有节点：返回空列表是正常状态，不是格式错误。
-  if (!built.count && total) return unsupportedResponse(format, built.unsupported);
+  if (!(built.count + (built.embeddedCount || 0)) && total) return unsupportedResponse(format, built.unsupported);
   const out = { ...headers, "content-type": contentType };
   if (built.unsupported.length) out["x-unsupported-nodes"] = String(built.unsupported.length);
   return new Response(built.text, { headers: out });
@@ -3004,6 +3071,11 @@ function toClash(nodes, caps, opts) {
     const p = node.proxy || cachedParseLink(node.link);
     if (!p) continue;
     const displayName = displayNodeName(node, p);
+    if (p.invalidPin || (p.pin && (!p.tls || !["vless", "anytls", "hy2", "tuic", "trojan"].includes(p.kind))) ||
+        (p.packetEncoding && !["xudp", "packetaddr", "packet"].includes(p.packetEncoding))) {
+      unsupported.push(displayName);
+      continue;
+    }
     // otter 是 otter-proxy 私有协议，Clash/Mihomo 没有对应 type；进订阅会让整份配置
     // 校验失败，所以只保留在 base64/v2ray 目标的原始链接里。
     if (p.kind === "otter") {
@@ -3041,6 +3113,7 @@ function toClash(nodes, caps, opts) {
       lines.push(`    version: ${p.version}`);
     } else if (p.kind === "vless") {
       lines.push(`    uuid: ${yamlString(p.uuid)}`);
+      if (p.packetEncoding) lines.push(`    packet-encoding: ${yamlString(p.packetEncoding === "packet" ? "packetaddr" : p.packetEncoding)}`);
       if (p.flow) lines.push(`    flow: ${yamlString(p.flow)}`);
       lines.push(`    tls: ${p.tls ? "true" : "false"}`);
       if (p.sni) lines.push(`    servername: ${yamlString(p.sni)}`);
@@ -3119,7 +3192,7 @@ function toClash(nodes, caps, opts) {
       emptyLines.push("x-otter: |");
       for (const link of otterLinks) emptyLines.push(`  ${link}`);
     }
-    return { text: emptyLines.join("\n") + "\n", unsupported, count };
+    return { text: emptyLines.join("\n") + "\n", unsupported, count, embeddedCount: otterLinks.length };
   }
   // Clash Verge / Mihomo 的"代理"页只展示 proxy-groups，没有组就显示"未获取到代理信息"。
   lines.push("proxy-groups:");
@@ -3143,7 +3216,7 @@ function toClash(nodes, caps, opts) {
     lines.push("x-otter: |");
     for (const link of otterLinks) lines.push(`  ${link}`);
   }
-  return { text: lines.join("\n") + "\n", unsupported, count };
+  return { text: lines.join("\n") + "\n", unsupported, count, embeddedCount: otterLinks.length };
 }
 
 function toSingbox(nodes, caps) {
@@ -3170,9 +3243,9 @@ function toSingbox(nodes, caps) {
       });
       continue;
     }
-    // SW-04：sing-box 没有"证书指纹固定"字段（certificate_public_key_sha256 是公钥 pin，
-    // 和证书指纹语义不同，不能混用），因此明确拒绝而不是退化成 insecure。
-    if (p.pin) { unsupported.push(displayName); continue; }
+    // Baseline sing-box 1.14 has only SPKI pinning, which is not a certificate hash.
+    // Do not emit the 1.15+ certificate_sha256 field to unversioned/1.14 clients.
+    if (p.pin || p.invalidPin || (p.packetEncoding && !["xudp", "packetaddr", "packet"].includes(p.packetEncoding))) { unsupported.push(displayName); continue; }
     // SW-07：sing-box 该版本不保证支持 xhttp 传输，明确拒绝，不降级成 tcp。
     if (p.kind === "vless" && (p.network === "xhttp" || p.network === "xhttp-reality")) { unsupported.push(displayName); continue; }
     const tag = uniqueNodeName(displayName, usedNames);
@@ -3185,6 +3258,7 @@ function toSingbox(nodes, caps) {
     }
     if (p.kind === "vless") {
       const o = { type: "vless", tag, server: p.server, server_port: p.port, uuid: p.uuid };
+      if (p.packetEncoding) o.packet_encoding = p.packetEncoding === "packet" ? "packetaddr" : p.packetEncoding;
       if (p.flow) o.flow = p.flow;
       if (p.tls) o.tls = tls;
       if (p.network === "ws") {

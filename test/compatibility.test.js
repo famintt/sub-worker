@@ -336,7 +336,7 @@ compatibility("unknown paths, method errors, CORS and legacy UI routes stay stab
   expectError(await request("/api/v1/does-not-exist", { token: READ }), 401, "unauthorized");
   expectError(await request("/sub/missing/" + READ), 404, "subscription not found");
   expectError(await request("/sub/BAD_NAME/" + READ), 400, "invalid machine name");
-  expectError(await request("/api/v1/report/v2"), 405, "method not allowed", { allow: "POST" });
+  expectError(await request("/api/v1/report/v2"), 405, "method not allowed", { allow: "POST, DELETE" });
   expectError(await request("/sub/v2/" + READ, { method: "POST", body: "ignored" }), 405, "method not allowed", { allow: "GET" });
   expectError(await request("/api/v1/nodes/v2", { method: "DELETE", token: ADMIN }), 405, "method not allowed", { allow: "GET, PUT" });
   for (const path of ["/sub/v2/" + READ, "/api/v1/machines", "/unknown"]) {

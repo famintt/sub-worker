@@ -4,16 +4,18 @@
 
 > 解决临时隧道（如 `*.trycloudflare.com`）重启后域名变化、多机节点分散、以及不同代理客户端格式不兼容的问题。
 
+**v2.3.0：** 修复 Manager 的 pcs 证书指纹与 Otter-only 订阅，兼容下划线机器名，补全 IPv6/XUDP，增加零 KV 能力查询和显式清空自动报告。升级、兼容范围与验证方法见 [UPGRADE-v2.3.0.md](./UPGRADE-v2.3.0.md)。
+
 ---
 
 ## 核心特性
 
 - **固定订阅入口**：无论后端节点如何变更或 Worker 重新部署，客户端订阅地址保持不变；支持 `workers.dev` 与自定义域名（自动从请求 `Origin` 推断，无需配置 `PUBLIC_BASE_URL`）。
-- **低消耗 Cloudflare Workers 架构（v2.2.0）**：
-  - **单次全量 `KV.list`**：将原 3~4 次按前缀枚举合并为 1 次，大幅节约 CF 免费版每日 `list` 额度；
+- **低消耗 Cloudflare Workers 架构**：
+  - **一次分页索引扫描**：避免按不同前缀重复扫描；数据超过一页时继续分页，超过安全上限或缺少 cursor 返回 503，避免发布不完整聚合结果；
   - **按索引精准读取 + 限流并发**：仅读取实际存在的 key，跳过缺失记录与已手动覆盖机器的 `report:`，并以并发上限 8 拉取；
   - **内容去重与空写跳过**：上报按 SHA-256 去重、机器顺序未变化跳过写入、静态上报密钥免查 KV；
-  - **零冗余计算**：读路径与列表计数跳过逐节点 SHA-256，带上限的链接解析缓存 + 分块 Base64 编解码，整包 gzip 仅约 **40 KiB**。
+  - **减少重复计算**：读路径与列表计数跳过逐节点 SHA-256，解析缓存同时限制 2048 条和 512 Ki 个 key 字符，使用分块 Base64 编解码；无需新增运行时依赖。
 - **现代化高速 WebUI（v2.2.0）**：
   - 主从双栏工作台，支持浅色 / 深色 / 跟随系统三态主题与移动端自适应；
   - 节点内存缓存秒切、本地增量状态更新（保存/新增/删除/重置不再全量重拉机器列表）、事件委托与就地 DOM 排序，彻底告别卡顿；
@@ -167,13 +169,14 @@ pnpm exec wrangler deploy
 
 - **标准 URI**：`vless://`、`anytls://`、`hysteria2://` / `hy2://`、`tuic://`、`trojan://`、`ss://`、`socks5://`、`vmess://`。
 - **Snell（Surge 风格行）**：自动解析 `NAME = snell, HOST, PORT, psk=..., version=N`。
-  - Clash / Mihomo 默认输出最高 **v5**（避免旧内核报 `snell version error: 6`）；内核 ≥ 1.19.34 可加 `?snell=6` 或 `?snell=all`；
+  - 明确的 Mihomo ≥ 1.19.34 核心 UA 自动允许 v6；旧版或不明核心默认最高 **v5**。确认客户端支持后可加 `?snell=6` 或 `?snell=all`；前端程序版本不会当作核心版本；
   - sing-box 仅在 UA 明确 ≥ `1.14.0` 时输出（v5 按 `version: 4` 输出），旧版本自动跳过；
   - Base64 订阅默认剔除 Snell 行以免 v2ray 系客户端解析出错；也可用 `?snell=off` 全局关闭。
 - **OTTER (`otter://`)**：
   - OTTO 客户端自动识别为 Clash 格式并在 YAML 末尾通过 `x-otter: |` 块标量内嵌 `otter://` 链接；普通 Clash 客户端默认不内嵌（可用 `?otter=1` / `?otter=off` 显式控制）；
   - Base64 订阅默认剔除 `otter://`，需要保留时加 `?otter=1`。
-- **不兼容节点处理**：如 Clash 不支持 `xhttp`、sing-box 不支持 `pinSHA256` 证书指纹时，仅跳过该节点并在响应头返回 `X-Unsupported-Nodes: <数量>`；仅当整份订阅无任何可表达节点时返回 `501`。
+- **证书指纹**：识别 Manager 的 `pcs` 和 `pinSHA256`，只接受完整证书 SHA-256，Clash 输出 `fingerprint`；非法或冲突值明确拒绝转换，不丢失 pin，也不自动改为跳过验证。
+- **不兼容节点处理**：当前转换器不输出 `xhttp`，也不向基线 sing-box 1.14 输出证书指纹字段；仅跳过该节点并在响应头返回 `X-Unsupported-Nodes: <数量>`。整份订阅没有可表达节点时返回 `501`；显式内嵌的 Otter 邀请也计入可表达内容。
 - **默认排序**：
   - 机器：`HK → KR → JP → SG → 其他亚洲 → US → DE → 其他欧洲 → 其他美洲 → 其他`（内置完整 ISO 3166-1 国家码与常见城市别名）；
   - 节点：`Reality → AnyTLS → Argo WS → CDN WS → HY2 → TUIC → SOCKS5 → Trojan → Snell → 其他`；
@@ -183,12 +186,14 @@ pnpm exec wrangler deploy
 
 ## API 速查（v1）
 
-管理接口均需请求头 `Authorization: Bearer <ADMIN_TOKEN>`；`machine` 名称格式为 `^[a-z0-9][a-z0-9-]{0,63}$`。
+管理接口均需请求头 `Authorization: Bearer <ADMIN_TOKEN>`；`machine` 名称格式为 `^[a-z0-9][a-z0-9_-]{0,63}$`，不把下划线改成连字符。公开的能力查询不需要管理密钥。
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | `GET` | `/health` | 公开 | 健康检查、版本号与凭据角色状态 |
 | `POST` | `/api/v1/report/:machine` | 按机密钥 / `REPORT_TOKEN` / 管理员 | 上报 Base64 节点内容（相同内容 SHA-256 去重不写 KV） |
+| `DELETE` | `/api/v1/report/:machine` | 按机密钥 / `REPORT_TOKEN` / 管理员 | 显式清空自动快照，保留手工覆盖、机器凭据及顺序；重复清空不写 KV |
+| `GET` | `/api/v1/capabilities` | 公开 | 静态格式、限额、摘要与权限契约，不读取 KV，不返回密钥或机器数据 |
 | `GET` | `/api/v1/settings` | 管理员 | 获取版本号、`read_token` 与 `legacy_token` 状态 |
 | `GET` | `/api/v1/machines` | 管理员 | 获取全部机器列表、节点数与排序 |
 | `POST` | `/api/v1/machines/:machine` | 管理员 | 注册新机器（不写入空 manual） |
