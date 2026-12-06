@@ -516,7 +516,8 @@ test("OTTO gets one Clash subscription mixing snell proxies with embedded otter 
   const body = await otto.text();
   assert.match(body, /type: snell/);
   assert.match(body, /x-otter: \|/);
-  assert.ok(body.split("\n").some((line) => line.trim() === otter), "otter 链接必须整行可被提取");
+  const namedOtter = otter.slice(0, otter.indexOf("#")) + "#PHX-otter";
+  assert.ok(body.split("\n").some((line) => line.trim() === namedOtter), "内嵌的 otter 链接应使用机器节点名");
 
   // 普通 Clash 客户端不应看到 otter 块（避免未知字段与"节点数对不上"的困惑）。
   const verge = await call(env, "GET", `/sub/phx/${READ}`, null, { "user-agent": "clash-verge/v2.4.6" });
@@ -529,6 +530,56 @@ test("OTTO gets one Clash subscription mixing snell proxies with embedded otter 
   assert.match(await forced.text(), /x-otter: \|/);
   const off = await call(env, "GET", `/sub/phx/${READ}?otter=off`, null, { "user-agent": "OTTO/1.6.0" });
   assert.doesNotMatch(await off.text(), /x-otter/);
+});
+
+test("Otter names match between machine, aggregate, and admin node views", async () => {
+  const env = makeEnv();
+  const payload = Buffer.from(JSON.stringify({
+    server: "192.0.2.22:35206",
+    server_name: "www.apple.com",
+    token: "fixture-token",
+  })).toString("base64url");
+  const original = "otter://" + payload + "#www.apple.com";
+  const expected = "otter://" + payload + "#FRA-AMD-2-otter";
+  await reportLinks(env, "fra-amd-2", [original]);
+  await reportLinks(env, "sg", [original]);
+
+  const individual = await call(env, "GET", "/sub/fra-amd-2/" + READ + "?format=links");
+  assert.equal(individual.status, 200);
+  assert.equal((await individual.text()).trim(), expected);
+
+  const aggregate = await call(env, "GET", "/sub/" + READ + "?format=links");
+  assert.equal(aggregate.status, 200);
+  const aggregateLinks = (await aggregate.text()).trim().split("\n");
+  assert.ok(aggregateLinks.includes(expected));
+  assert.ok(aggregateLinks.includes("otter://" + payload + "#SG-otter"));
+
+  const otto = await call(env, "GET", "/sub/fra-amd-2/" + READ + "?format=clash&otter=1");
+  assert.equal(otto.status, 200);
+  assert.ok((await otto.text()).includes("  " + expected));
+
+  const adminView = await call(env, "GET", "/api/v1/nodes/fra-amd-2", null, admin);
+  assert.equal(adminView.status, 200);
+  const adminNodes = await adminView.json();
+  assert.equal(adminNodes.nodes[0].name, "FRA-AMD-2-otter");
+  assert.equal(adminNodes.nodes[0].link, expected);
+
+  const saved = await call(env, "PUT", "/api/v1/nodes/fra-amd-2", JSON.stringify({
+    nodes: [{ link: original, name: "www.apple.com" }],
+  }), { ...admin, "content-type": "application/json" });
+  assert.equal(saved.status, 200);
+  const savedNodes = await saved.json();
+  assert.equal(savedNodes.nodes[0].name, "FRA-AMD-2-otter");
+  assert.equal(savedNodes.nodes[0].link, expected);
+
+  const customName = "Frankfurt Otter";
+  const custom = await call(env, "PUT", "/api/v1/nodes/fra-amd-2", JSON.stringify({
+    nodes: [{ link: original, name: customName }],
+  }), { ...admin, "content-type": "application/json" });
+  assert.equal(custom.status, 200);
+  const customNodes = await custom.json();
+  assert.equal(customNodes.nodes[0].name, customName);
+  assert.equal(customNodes.nodes[0].link, original.slice(0, original.indexOf("#")) + "#" + encodeURIComponent(customName));
 });
 
 test("snell lines from Surge-style managers are parsed for Clash and sing-box", async () => {

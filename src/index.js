@@ -1,7 +1,7 @@
 import { handleV2 } from "./v2.js";
 
 /**
- * sub-worker v2.3.0
+ * sub-worker v2.3.1
  *
  * 固定订阅入口 + 多机器自动上报 + WebUI 机器/节点管理 + 客户端格式适配
  *
@@ -24,7 +24,7 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.3.0";
+const VERSION = "2.3.1";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -306,7 +306,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
     <div class="brand">
       <span class="logo"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2"/><path d="M12 7.2v4.2M10.3 13.1l-3.5 3.5M13.7 13.1l3.5 3.5"/></svg></span>
       <span class="btitle">sub-worker</span>
-      <span class="ver" id="version">v2.3.0</span>
+      <span class="ver" id="version">v2.3.1</span>
     </div>
     <div class="stats">
       <span class="pill"><b id="stat-machines">0</b> 机器</span>
@@ -2151,15 +2151,41 @@ function sortReportNodes(nodes) {
   return out;
 }
 
-function nodesFromReportRecord(rep) {
-  if (!rep) return [];
-  return sortReportNodes(normalizeLinksNoIds(splitLinks(decodeSafe(rep.content))));
+function nameOtterNodesForMachine(nodes, machine) {
+  const machineName = String(machine || "").toUpperCase();
+  if (!machineName) return nodes;
+  return nodes.map((node) => {
+    const parsed = cachedParseLink(node.link);
+    if (!parsed || parsed.kind !== "otter") return node;
+
+    const parsedName = String(parsed.name || "").trim();
+    const currentName = String(node.name || "").trim();
+    const serverName = String(parsed.sni || "").trim();
+    const usesServerNameAsLabel = serverName && parsedName.toLowerCase() === serverName.toLowerCase();
+    const looksLikeHostnameLabel = parsedName.includes(".") && /^[a-z0-9.-]+$/i.test(parsedName);
+    const hasGeneratedMachinePrefix = currentName.toLowerCase() === (machineName + "-" + parsedName).toLowerCase();
+    const hasMachineLabel = currentName.toLowerCase() === (machineName + "-otter").toLowerCase();
+    const hasGeneratedOtterName = !currentName || (currentName === parsedName
+      && (usesServerNameAsLabel || looksLikeHostnameLabel || /^otter(?:-|$)/i.test(parsedName)))
+      || hasGeneratedMachinePrefix || hasMachineLabel;
+    const name = hasGeneratedOtterName ? machineName + "-otter" : currentName;
+    const link = String(node.link || "");
+    const hash = link.indexOf("#");
+    const namedLink = (hash >= 0 ? link.slice(0, hash) : link) + "#" + encodeURIComponent(name);
+    return { ...node, name, link: namedLink };
+  });
 }
 
-async function nodesFromReportRecordWithIds(rep) {
+function nodesFromReportRecord(rep, machine) {
+  if (!rep) return [];
+  const nodes = sortReportNodes(normalizeLinksNoIds(splitLinks(decodeSafe(rep.content))));
+  return nameOtterNodesForMachine(nodes, machine);
+}
+
+async function nodesFromReportRecordWithIds(rep, machine) {
   if (!rep) return [];
   const nodes = await normalizeNodes(splitLinks(decodeSafe(rep.content)), [], undefined, { includeIds: true });
-  return sortReportNodes(nodes);
+  return nameOtterNodesForMachine(sortReportNodes(nodes), machine);
 }
 
 function countValidUniqueLinks(links) {
@@ -2186,11 +2212,12 @@ async function nodesOf(env, machine, options = {}) {
   const manual = HAS_OWN(options, "manualRecord")
     ? options.manualRecord
     : await loadManual(env, machine, { repairEmpty, preloaded: options.preloaded });
-  if (manual) return nodesFromManualRecord(manual);
+  if (manual) return nameOtterNodesForMachine(nodesFromManualRecord(manual), machine);
   const rep = HAS_OWN(options, "reportRecord")
     ? options.reportRecord
     : await loadReport(env, machine, options.preloaded);
-  return includeIds ? await nodesFromReportRecordWithIds(rep) : nodesFromReportRecord(rep);
+  const nodes = includeIds ? await nodesFromReportRecordWithIds(rep, machine) : nodesFromReportRecord(rep, machine);
+  return nameOtterNodesForMachine(nodes, machine);
 }
 
 /* ---------------- 订阅 ---------------- */
@@ -2292,7 +2319,10 @@ async function getOne(env, machine, token, request) {
 
   let nodesManual = firstManual;
   if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
-  const nodes = nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep);
+  const nodes = nameOtterNodesForMachine(
+    nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep, machine),
+    machine,
+  );
   return subResponse(nodes, request, { "x-machine": machine, "x-updated-at": (firstManual && firstManual.updated_at) || (rep && rep.updated_at) || "" });
 }
 
@@ -2367,7 +2397,10 @@ async function getAll(env, token, request) {
     }
     let nodesManual = firstManual;
     if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
-    const nodes = nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep);
+    const nodes = nameOtterNodesForMachine(
+      nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep, machine),
+      machine,
+    );
     return { machine, manual: Boolean(firstManual), nodes };
   });
 
@@ -2407,7 +2440,10 @@ async function getNodeConfig(env, machine) {
   }
   let nodesManual = firstManual;
   if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
-  const nodes = nodesManual ? nodesFromManualRecord(nodesManual) : await nodesFromReportRecordWithIds(rep);
+  const nodes = nameOtterNodesForMachine(
+    nodesManual ? nodesFromManualRecord(nodesManual) : await nodesFromReportRecordWithIds(rep, machine),
+    machine,
+  );
   return json({
     ok: true,
     machine,
@@ -2444,7 +2480,7 @@ async function putNodeConfig(request, env, machine) {
     links.push(link);
     inputs.push({ link, name: typeof item.name === "string" ? item.name.trim().slice(0, 160) : "" });
   }
-  const nodes = await normalizeNodes(links, [], inputs, { includeIds: true });
+  const nodes = nameOtterNodesForMachine(await normalizeNodes(links, [], inputs, { includeIds: true }), machine);
   // 保存空列表等于撤销手工覆盖：删掉覆盖键，让节点回到自动上报，而不是留一个空壳挡住上报。
   if (nodes.length === 0) {
     const [, rep] = await Promise.all([
@@ -2452,7 +2488,10 @@ async function putNodeConfig(request, env, machine) {
       loadReport(env, machine),
     ]);
     const fallbackManual = legacyManualOf(rep, machine);
-    const fallback = fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep);
+    const fallback = nameOtterNodesForMachine(
+      fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep, machine),
+      machine,
+    );
     return json({
       ok: true,
       machine,
@@ -2514,7 +2553,10 @@ async function resetMachine(env, machine) {
     env.SUBS.get(`report:${machine}`, { type: "json" }),
   ]);
   const fallbackManual = legacyManualOf(rep, machine);
-  const nodes = fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep);
+  const nodes = nameOtterNodesForMachine(
+    fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep, machine),
+    machine,
+  );
   return json({ ok: true, machine, manual: false, has_report: Boolean(rep), nodes });
 }
 

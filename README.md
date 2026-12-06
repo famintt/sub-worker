@@ -4,7 +4,7 @@
 
 > 解决临时隧道（如 `*.trycloudflare.com`）重启后域名变化、多机节点分散、以及不同代理客户端格式不兼容的问题。
 
-**v2.3.0：** 修复 Manager 的 pcs 证书指纹与 Otter-only 订阅，兼容下划线机器名，补全 IPv6/XUDP，增加零 KV 能力查询和显式清空自动报告。升级、兼容范围与验证方法见 [UPGRADE-v2.3.0.md](./UPGRADE-v2.3.0.md)。
+**v2.3.1：** Otter 节点在单机订阅、聚合订阅与 WebUI 中统一使用机器名生成标签，并同步更新分享链接片段。v2.3.0 同时修复 Manager 的 pcs 证书指纹与 Otter-only 订阅，兼容下划线机器名，补全 IPv6/XUDP，增加零 KV 能力查询和显式清空自动报告。升级说明见 [UPGRADE-v2.3.1.md](./UPGRADE-v2.3.1.md)。
 
 ---
 
