@@ -1,7 +1,7 @@
 import { handleV2 } from "./v2.js";
 
 /**
- * sub-worker v2.3.1
+ * sub-worker v2.3.2
  *
  * 固定订阅入口 + 多机器自动上报 + WebUI 机器/节点管理 + 客户端格式适配
  *
@@ -24,7 +24,7 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.3.1";
+const VERSION = "2.3.2";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -37,13 +37,21 @@ const LINK_PARSE_CACHE_MAX = 2048;
 const LINK_PARSE_CACHE_CHARS_MAX = 512 * 1024;
 let linkParseCacheChars = 0;
 const HAS_OWN = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+const OTTER_LINK_RE = /^otter:\/\//i;
+const VMESS_LINK_RE = /^vmess:\/\//i;
+const URI_LINK_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const LINK_CONTROL_RE = /[\x00-\x1f\x7f\u0085\u{2028}\u{2029}]/u;
+const SNELL_CONTROL_RE = /[\x00-\x08\x0a-\x1f\x7f\u0085\u{2028}\u{2029}]/u;
+// Match complete UA product tokens, never substrings such as bottom/risotto/ottobar.
+const OTTO_UA_RE = /(?:^|[\s(;])otto(?:[ _-]+x)?(?=\/|[\s();]|$)/i;
 
-function cachedParseLink(link) {
-  const key = String(link || "");
-  if (key.length > MAX_LINK) return parseLink(key);
+function cacheParsedLink(key, parsed) {
+  // All parser fields are scalars. Freeze once so no request can alter another
+  // request's cached transport, credentials or display label.
+  if (parsed) Object.freeze(parsed);
+  if (key.length > MAX_LINK) return parsed;
   const hit = LINK_PARSE_CACHE.get(key);
   if (hit !== undefined) return hit;
-  const parsed = parseLink(key);
   while (LINK_PARSE_CACHE.size >= LINK_PARSE_CACHE_MAX || linkParseCacheChars + key.length > LINK_PARSE_CACHE_CHARS_MAX) {
     const first = LINK_PARSE_CACHE.keys().next().value;
     if (first === undefined) break;
@@ -53,6 +61,39 @@ function cachedParseLink(link) {
   LINK_PARSE_CACHE.set(key, parsed);
   linkParseCacheChars += key.length;
   return parsed;
+}
+
+function cachedParseLink(link) {
+  const key = String(link || "");
+  const hit = LINK_PARSE_CACHE.get(key);
+  if (hit === undefined) return cacheParsedLink(key, parseLink(key));
+  // Map insertion order supplies bounded O(1) LRU eviction, not FIFO churn.
+  LINK_PARSE_CACHE.delete(key);
+  LINK_PARSE_CACHE.set(key, hit);
+  return hit;
+}
+
+// Renaming changes only a display label. Seed aliases only when a fresh parse
+// would have exactly the same fields (not an empty-name parser fallback).
+function namedLink(link, name, parsed = cachedParseLink(link)) {
+  name = String(name).toWellFormed();
+  let next;
+  if (VMESS_LINK_RE.test(link)) {
+    if (!parsed) throw new Error("invalid_vmess_link");
+    if (parsed.name === name) return link;
+    const config = vmessConfig(link);
+    config.ps = name;
+    next = "vmess://" + encodeBase64(JSON.stringify(config));
+  } else if (!URI_LINK_RE.test(link)) {
+    if (parsed?.kind !== "snell" || !name.trim() || /[=\x00-\x1f\x7f\u0085\u{2028}\u{2029}]/u.test(name)) throw new Error("invalid_node_name");
+    name = name.trim();
+    next = name + link.slice(link.indexOf("="));
+  } else {
+    const hash = link.indexOf("#");
+    next = (hash < 0 ? link : link.slice(0, hash)) + "#" + encodeURIComponent(name);
+  }
+  if (parsed && name) cacheParsedLink(next, { ...parsed, name, ...(parsed.kind === "otter" ? { link: next } : {}) });
+  return next;
 }
 
 const UI_HTML = `<!doctype html>
@@ -306,7 +347,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
     <div class="brand">
       <span class="logo"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2"/><path d="M12 7.2v4.2M10.3 13.1l-3.5 3.5M13.7 13.1l3.5 3.5"/></svg></span>
       <span class="btitle">sub-worker</span>
-      <span class="ver" id="version">v2.3.1</span>
+      <span class="ver" id="version">v2.3.2</span>
     </div>
     <div class="stats">
       <span class="pill"><b id="stat-machines">0</b> 机器</span>
@@ -526,7 +567,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
       <div id="subs-global"></div>
       <div class="sec-title">当前机器 <b id="subs-cur"></b></div>
       <div id="subs-local"></div>
-      <div class="hint">客户端会按 User-Agent 自动选择格式，也可用 <code>?format=clash|singbox|links</code> 显式指定。</div>
+      <div class="hint">客户端会按 User-Agent 自动选择格式，也可用 <code>?format=clash|singbox|base64|links</code> 显式指定。Otter 仅支持 OTTO X；其他客户端默认隐藏。手动导出可加 <code>&amp;otter=1</code>，强制隐藏可加 <code>&amp;otter=0</code>；sing-box 始终不输出 Otter。</div>
     </div>
     <div class="mdl-foot">
       <button class="btn" data-close type="button">关闭</button>
@@ -1783,6 +1824,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    try { decodeURIComponent(path); }
+    catch { return json({ ok: false, error: "invalid path encoding" }, 400); }
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders() });
     if (path.startsWith("/api/v2/")) {
@@ -1792,8 +1835,9 @@ export default {
         checkToken,
         readLimitedText,
         normalizeNodes,
-        machineNodes: (env, machine) => nodesOf(env, machine, { repairEmpty: false }),
+        machineNodes: (env, machine) => nodesOf(env, machine, { repairEmpty: false, includeIds: false }),
         sha256Hex,
+        namedLink,
         subResponse,
       });
     }
@@ -1857,7 +1901,7 @@ export default {
         limits: { body_bytes: MAX_BODY, nodes: MAX_NODES, link_characters: MAX_LINK },
         permissions: { read_scope: "all-machines", report_scope: "per-machine-or-global", separate_read_token: true },
         report: { encoding: "base64", hash: "sha256-of-base64-without-whitespace", duplicate_nodes: "omitted", manual_true: "saved-but-manual-override-active", clear_method: "DELETE" },
-        conversion: { xhttp: "raw-or-base64", certificate_pin: { clash: true, singbox: false }, snell: "client-capability-gated", otter: "raw-or-explicit-embed" },
+        conversion: { xhttp: "raw-or-base64", certificate_pin: { clash: true, singbox: false }, snell: "client-capability-gated", otter: "otto-ua-or-explicit-opt-in", otter_formats: { clash: "x-otter", base64: "uri", links: "uri", singbox: false } },
       });
     }
 
@@ -2155,37 +2199,37 @@ function nameOtterNodesForMachine(nodes, machine) {
   const machineName = String(machine || "").toUpperCase();
   if (!machineName) return nodes;
   return nodes.map((node) => {
+    if (!OTTER_LINK_RE.test(node.link)) return node;
     const parsed = cachedParseLink(node.link);
-    if (!parsed || parsed.kind !== "otter") return node;
+    if (!parsed) return node;
 
     const parsedName = String(parsed.name || "").trim();
     const currentName = String(node.name || "").trim();
     const serverName = String(parsed.sni || "").trim();
     const usesServerNameAsLabel = serverName && parsedName.toLowerCase() === serverName.toLowerCase();
-    const looksLikeHostnameLabel = parsedName.includes(".") && /^[a-z0-9.-]+$/i.test(parsedName);
-    const hasGeneratedMachinePrefix = currentName.toLowerCase() === (machineName + "-" + parsedName).toLowerCase();
+    const looksLikeHostnameLabel = parsedName.includes(".") && /^[\p{L}\p{M}\p{N}.-]+$/u.test(parsedName);
+    const fallbackName = parsed.server ? "OTTER-" + parsed.server.replace(/[:\[\]]/g, "_") : "OTTER";
+    const generatedLabel = usesServerNameAsLabel || looksLikeHostnameLabel || /^otter$/i.test(parsedName)
+      || parsedName === fallbackName || /^otter-\d+-otter$/i.test(parsedName);
+    const hasGeneratedMachinePrefix = generatedLabel && currentName.toLowerCase() === (machineName + "-" + parsedName).toLowerCase();
     const hasMachineLabel = currentName.toLowerCase() === (machineName + "-otter").toLowerCase();
-    const hasGeneratedOtterName = !currentName || (currentName === parsedName
-      && (usesServerNameAsLabel || looksLikeHostnameLabel || /^otter(?:-|$)/i.test(parsedName)))
+    const hasGeneratedOtterName = !currentName || (currentName === parsedName && generatedLabel)
       || hasGeneratedMachinePrefix || hasMachineLabel;
     const name = hasGeneratedOtterName ? machineName + "-otter" : currentName;
-    const link = String(node.link || "");
-    const hash = link.indexOf("#");
-    const namedLink = (hash >= 0 ? link.slice(0, hash) : link) + "#" + encodeURIComponent(name);
-    return { ...node, name, link: namedLink };
+    const link = namedLink(String(node.link || ""), name, parsed);
+    return node.name === name && node.link === link ? node : { ...node, name, link };
   });
 }
 
-function nodesFromReportRecord(rep, machine) {
+function nodesFromReportRecord(rep) {
   if (!rep) return [];
-  const nodes = sortReportNodes(normalizeLinksNoIds(splitLinks(decodeSafe(rep.content))));
-  return nameOtterNodesForMachine(nodes, machine);
+  return sortReportNodes(normalizeLinksNoIds(splitLinks(decodeSafe(rep.content))));
 }
 
-async function nodesFromReportRecordWithIds(rep, machine) {
+async function nodesFromReportRecordWithIds(rep) {
   if (!rep) return [];
   const nodes = await normalizeNodes(splitLinks(decodeSafe(rep.content)), [], undefined, { includeIds: true });
-  return nameOtterNodesForMachine(sortReportNodes(nodes), machine);
+  return sortReportNodes(nodes);
 }
 
 function countValidUniqueLinks(links) {
@@ -2207,16 +2251,18 @@ function countReportNodes(rep) {
 }
 
 async function nodesOf(env, machine, options = {}) {
-  const repairEmpty = options.repairEmpty !== false;
-  const includeIds = options.includeIds !== false;
-  const manual = HAS_OWN(options, "manualRecord")
-    ? options.manualRecord
-    : await loadManual(env, machine, { repairEmpty, preloaded: options.preloaded });
-  if (manual) return nameOtterNodesForMachine(nodesFromManualRecord(manual), machine);
-  const rep = HAS_OWN(options, "reportRecord")
-    ? options.reportRecord
-    : await loadReport(env, machine, options.preloaded);
-  const nodes = includeIds ? await nodesFromReportRecordWithIds(rep, machine) : nodesFromReportRecord(rep, machine);
+  const pre = options.preloaded || {};
+  const rawManual = HAS_OWN(options, "manualRecord") ? options.manualRecord
+    : HAS_OWN(pre, "manual") ? pre.manual : await env.SUBS.get(`manual:${machine}`, { type: "json" });
+  if (rawManual && Array.isArray(rawManual.nodes)) {
+    if (rawManual.nodes.length) return nameOtterNodesForMachine(nodesFromManualRecord(rawManual), machine);
+    if (options.repairEmpty !== false) await env.SUBS.delete(`manual:${machine}`);
+  }
+  // Fetch the automatic/legacy snapshot only once, including legacy manual fallback.
+  const rep = HAS_OWN(options, "reportRecord") ? options.reportRecord : await loadReport(env, machine, pre);
+  const manual = legacyManualOf(rep, machine);
+  const nodes = manual ? nodesFromManualRecord(manual)
+    : options.includeIds === false ? nodesFromReportRecord(rep) : await nodesFromReportRecordWithIds(rep);
   return nameOtterNodesForMachine(nodes, machine);
 }
 
@@ -2254,6 +2300,9 @@ async function report(request, env, machine) {
   } else if (!old) {
     const sub = await env.SUBS.get(`sub:${machine}`, { type: "json" });
     manual = legacyManualOf(legacyFromSub(machine, sub), machine);
+    // Publishing the first report suppresses sub:* fallback. Preserve a legacy
+    // manual override first, just as explicit clear does, so it is not lost.
+    if (manual) await env.SUBS.put(`manual:${machine}`, JSON.stringify(manual));
   }
 
   if (old && old.hash === hash) {
@@ -2320,7 +2369,7 @@ async function getOne(env, machine, token, request) {
   let nodesManual = firstManual;
   if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
   const nodes = nameOtterNodesForMachine(
-    nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep, machine),
+    nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep),
     machine,
   );
   return subResponse(nodes, request, { "x-machine": machine, "x-updated-at": (firstManual && firstManual.updated_at) || (rep && rep.updated_at) || "" });
@@ -2332,21 +2381,21 @@ async function getOne(env, machine, token, request) {
 // 节点统一加机器前缀：URI 改 #fragment，Surge 风格行改 "NAME = " 左侧。
 function renameNodeForMachine(node, machine) {
   const tag = String(machine || "").toUpperCase();
-  const slug = String(machine || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const base = String(node.name || "").trim();
   if (!base || !tag) return node;
-  if (base.toUpperCase().includes(tag) || base.toLowerCase().replace(/[^a-z0-9]/g, "").includes(slug)) return node;
+  const label = base.toUpperCase();
+  if (label === tag || label.startsWith(tag + "-") || label.startsWith(tag + "_") || label.startsWith(tag + " ")) return node;
   // mm 生成的 tag 形如 snell-24443-Snell，前缀后变成 KR-DANDAN-snell-24443-Snell，太啰嗦。
   const cleaned = base.replace(/^snell-\d+-snell$/i, "Snell").replace(/^otter-\d+-otter$/i, "Otter");
   const name = `${tag}-${cleaned}`;
   const link = String(node.link || "");
   let next = link;
-  if (link.includes("://")) {
-    const hash = link.indexOf("#");
-    next = (hash >= 0 ? link.slice(0, hash) : link) + "#" + encodeURIComponent(name).replace(/%2F/gi, "/");
-  } else {
-    const m = link.match(/^\s*([^=]+?)\s*=/);
-    if (m) next = name + link.slice(m[0].length - 1);
+  try {
+    next = namedLink(link, name);
+  } catch {
+    // Legacy/manual KV may contain a malformed VMess payload. Keep raw exports
+    // available; structured formatters count it as unsupported instead of 500.
+    return node;
   }
   return { ...node, name, link: next };
 }
@@ -2374,6 +2423,7 @@ async function getAll(env, token, request) {
   if (!index) return json({ ok: false, error: "machine index pagination incomplete" }, 503);
   const order = index.order;
   const rank = new Map(order.map((m, i) => [m, i]));
+  for (const machine of index.names) if (!rank.has(machine)) rank.set(machine, order.length + defaultMachineRank(machine));
 
   const rows = await mapLimit(index.names, 8, async (machine) => {
     const manualKey = `manual:${machine}`;
@@ -2398,7 +2448,7 @@ async function getAll(env, token, request) {
     let nodesManual = firstManual;
     if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
     const nodes = nameOtterNodesForMachine(
-      nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep, machine),
+      nodesManual ? nodesFromManualRecord(nodesManual) : nodesFromReportRecord(rep),
       machine,
     );
     return { machine, manual: Boolean(firstManual), nodes };
@@ -2412,8 +2462,8 @@ async function getAll(env, token, request) {
   }
   const renamed = disambiguateNodes(all);
   renamed.sort((a, b) => {
-    const ar = rank.has(a.machine) ? rank.get(a.machine) : defaultMachineRank(a.machine);
-    const br = rank.has(b.machine) ? rank.get(b.machine) : defaultMachineRank(b.machine);
+    const ar = rank.get(a.machine);
+    const br = rank.get(b.machine);
     return ar - br || (Number(a._sort) || 0) - (Number(b._sort) || 0) || String(a.machine).localeCompare(String(b.machine)) || String(a.name).localeCompare(String(b.name));
   });
   return subResponse(renamed, request, { "x-machines": String(index.names.length), "x-nodes": String(renamed.length), "x-manual-machines": String(manual), "x-machine-order": order.join(",") });
@@ -2441,7 +2491,7 @@ async function getNodeConfig(env, machine) {
   let nodesManual = firstManual;
   if (!nodesManual && manualEmpty) nodesManual = legacyManualOf(rep, machine);
   const nodes = nameOtterNodesForMachine(
-    nodesManual ? nodesFromManualRecord(nodesManual) : await nodesFromReportRecordWithIds(rep, machine),
+    nodesManual ? nodesFromManualRecord(nodesManual) : await nodesFromReportRecordWithIds(rep),
     machine,
   );
   return json({
@@ -2478,7 +2528,10 @@ async function putNodeConfig(request, env, machine) {
     const link = item.link.trim();
     if (!link || link.length > MAX_LINK || !cachedParseLink(link)) return json({ ok: false, error: "invalid node link: " + link.slice(0, 60) }, 400);
     links.push(link);
-    inputs.push({ link, name: typeof item.name === "string" ? item.name.trim().slice(0, 160) : "" });
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    if (!name.isWellFormed() || LINK_CONTROL_RE.test(name)) return json({ ok: false, error: "invalid node name" }, 400);
+    // Do not split an astral code point at the legacy 160 UTF-16-unit limit.
+    inputs.push({ link, name: name.slice(0, 160).replace(/[\uD800-\uDBFF]$/, "") });
   }
   const nodes = nameOtterNodesForMachine(await normalizeNodes(links, [], inputs, { includeIds: true }), machine);
   // 保存空列表等于撤销手工覆盖：删掉覆盖键，让节点回到自动上报，而不是留一个空壳挡住上报。
@@ -2489,7 +2542,7 @@ async function putNodeConfig(request, env, machine) {
     ]);
     const fallbackManual = legacyManualOf(rep, machine);
     const fallback = nameOtterNodesForMachine(
-      fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep, machine),
+      fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep),
       machine,
     );
     return json({
@@ -2554,7 +2607,7 @@ async function resetMachine(env, machine) {
   ]);
   const fallbackManual = legacyManualOf(rep, machine);
   const nodes = nameOtterNodesForMachine(
-    fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep, machine),
+    fallbackManual ? nodesFromManualRecord(fallbackManual) : await nodesFromReportRecordWithIds(rep),
     machine,
   );
   return json({ ok: true, machine, manual: false, has_report: Boolean(rep), nodes });
@@ -2591,6 +2644,7 @@ async function listMachines(env) {
   if (!index) return json({ ok: false, error: "machine index pagination incomplete" }, 503);
   const order = index.order;
   const rank = new Map(order.map((m, i) => [m, i]));
+  for (const machine of index.names) if (!rank.has(machine)) rank.set(machine, order.length + defaultMachineRank(machine));
 
   const machines = await mapLimit(index.names, 8, async (machine) => {
     const manualPromise = index.manual.has(machine)
@@ -2643,8 +2697,8 @@ async function listMachines(env) {
   });
 
   machines.sort((a, b) => {
-    const ar = rank.has(a.machine) ? rank.get(a.machine) : defaultMachineRank(a.machine);
-    const br = rank.has(b.machine) ? rank.get(b.machine) : defaultMachineRank(b.machine);
+    const ar = rank.get(a.machine);
+    const br = rank.get(b.machine);
     return ar - br || a.machine.localeCompare(b.machine);
   });
   return json({ ok: true, count: machines.length, machines, machine_order: order });
@@ -2668,7 +2722,7 @@ async function deleteMachine(env, machine) {
 
 async function getMachineOrder(env) {
   const raw = await env.SUBS.get("meta:machine_order", { type: "json" });
-  return Array.isArray(raw) ? raw.filter((x) => typeof x === "string" && MACHINE_RE.test(x)) : [];
+  return Array.isArray(raw) ? [...new Set(raw.filter((x) => typeof x === "string" && MACHINE_RE.test(x)))] : [];
 }
 
 async function putMachineOrder(request, env) {
@@ -2678,9 +2732,10 @@ async function putMachineOrder(request, env) {
   try { data = JSON.parse(limited.text); } catch { return json({ ok: false, error: "invalid json" }, 400); }
   if (!data || !Array.isArray(data.machines)) return json({ ok: false, error: "machines must be an array" }, 400);
   const unique = [];
+  const seen = new Set();
   for (const item of data.machines) {
     if (typeof item !== "string" || !MACHINE_RE.test(item)) return json({ ok: false, error: "invalid machine name" }, 400);
-    if (!unique.includes(item)) unique.push(item);
+    if (!seen.has(item)) { seen.add(item); unique.push(item); }
   }
   const raw = await env.SUBS.get("meta:machine_order", { type: "json" });
   if (Array.isArray(raw) && raw.length === unique.length && raw.every((item, i) => item === unique[i])) {
@@ -2785,12 +2840,11 @@ async function normalizeNodes(links, previous, inputs, options = {}) {
     const old = prev.get(link) || {};
     const input = inputMap.get(link) || {};
     const name = input.name || old.name || parsed.name;
-    if (includeIds) {
-      const id = (await sha256Hex(link)).slice(0, 16);
-      out.push({ id, name, link, protocol: parsed.kind, order: out.length });
-    } else {
-      out.push({ name, link, protocol: parsed.kind, order: out.length });
-    }
+    out.push({ name, link, protocol: parsed.kind, order: out.length });
+  }
+  if (includeIds) {
+    // Bound concurrent WebCrypto work; serial awaits dominated 500-node saves.
+    await mapLimit(out, 8, async (node) => { node.id = (await sha256Hex(node.link)).slice(0, 16); });
   }
   return out;
 }
@@ -2824,7 +2878,7 @@ function parseSnellLine(line) {
   const version = Number(opts.version || 5);
   if (!Number.isInteger(version) || version < 1 || version > 6) return null;
   const name = m[1].trim();
-  return { kind: "snell", server, port, psk, version, name: name || `Snell-${server}:${port}`, insecure: false, pin: "" };
+  return { kind: "snell", server, port, psk, version, name: name || `Snell-${server}:${port}`, insecure: false, pin: "", unsupportedOptions: Boolean(opts.obfs && opts.obfs !== "none") };
 }
 
 function safeDecode(value) {
@@ -2832,7 +2886,27 @@ function safeDecode(value) {
 }
 
 function addressHost(host) {
-  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (typeof host !== "string" || !host || /[\s/?#@\\\x00-\x1f\x7f]/.test(host)) return "";
+  if (host.startsWith("[") && host.endsWith("]")) return new URL("http://" + host).hostname.slice(1, -1);
+  if (host.includes(":")) return new URL("http://[" + host + "]").hostname.slice(1, -1);
+  // Custom-scheme WHATWG URLs percent-encode IDNs instead of applying IDNA.
+  return /[^\x00-\x7f]|%/.test(host) ? new URL("http://" + host).hostname : host;
+}
+
+function transportName(value) {
+  const name = (value || "tcp").toLowerCase();
+  return name === "raw" ? "tcp" : name;
+}
+
+function uriPassword(url) {
+  return safeDecode(url.username) + (url.password ? ":" + safeDecode(url.password) : "");
+}
+
+function uriTransport(params) {
+  return {
+    network: transportName(params.get("type")), path: params.get("path") || "",
+    host: params.get("host") || "", serviceName: params.get("serviceName") || "",
+  };
 }
 
 // pcs and pinSHA256 both mean certificate SHA-256, never SPKI/public-key SHA-256.
@@ -2847,8 +2921,8 @@ function certificatePin(params) {
   return { pin: normalized[0], invalidPin: false };
 }
 
-// otter:// 是 otter-proxy 的自定义邀请链接（base64url JSON）。Clash/sing-box 都没有
-// 这个协议，但 base64/v2ray 目标可以原样带走链接，让用户手动交给 otter-client。
+// otter:// carries a UTF-8 base64url invitation, understood only by OTTO X.
+// Keep opaque invitations intact for OTTO X/manual exports, never native proxies.
 function parseOtterLink(link) {
   const raw = String(link || "").trim();
   const hash = raw.indexOf("#");
@@ -2858,7 +2932,7 @@ function parseOtterLink(link) {
   try {
     const b64 = body.replace(/-/g, "+").replace(/_/g, "/");
     const pad = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    invite = JSON.parse(atob(pad));
+    invite = JSON.parse(decodeBase64(pad));
   } catch { invite = null; }
   const fragment = hash >= 0 ? safeDecode(raw.slice(hash + 1)) : "";
   const server = invite && typeof invite.server === "string" ? invite.server : "";
@@ -2868,10 +2942,20 @@ function parseOtterLink(link) {
 
 function parseLink(link) {
   try {
-    if (link.startsWith("vmess://")) return parseVmess(link);
-    if (/^otter:\/\//i.test(String(link || "").trim())) return parseOtterLink(link);
-    // 非 URI 形式（Surge 的 snell 行）走专用解析，避免 new URL 直接抛错被吞掉。
-    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(link)) return parseSnellLine(link);
+    // Tabs are structural in Surge lines, never in URI invitations. Unicode
+    // YAML line separators are unsafe even when JavaScript does not split them.
+    if (!URI_LINK_RE.test(link)) return SNELL_CONTROL_RE.test(link) ? null : parseSnellLine(link);
+    if (LINK_CONTROL_RE.test(link)) return null;
+    if (VMESS_LINK_RE.test(link)) return parseVmess(link);
+    if (OTTER_LINK_RE.test(link)) return parseOtterLink(link);
+    // Legacy Shadowsocks encodes the entire authority, unlike SIP002's userinfo.
+    const legacySS = /^ss:\/\/([^?#]+)([?#].*)?$/i.exec(link);
+    if (legacySS && !legacySS[1].includes("@")) {
+      const decoded = decodeBase64(legacySS[1].replace(/-/g, "+").replace(/_/g, "/"));
+      const at = decoded.lastIndexOf("@"), colon = decoded.indexOf(":");
+      if (colon < 1 || at <= colon) return null;
+      link = "ss://" + encodeURIComponent(decoded.slice(0, colon)) + ":" + encodeURIComponent(decoded.slice(colon + 1, at)) + "@" + decoded.slice(at + 1) + (legacySS[2] || "");
+    }
     const u = new URL(link);
     const kind = u.protocol.replace(/:$/, "").toLowerCase();
     const q = u.searchParams;
@@ -2883,21 +2967,20 @@ function parseLink(link) {
       kind, server, port,
       name: fragment || `${kind.toUpperCase()}-${server}`,
       insecure: hasInsecureFlag(q),
+      alpn: q.get("alpn") || "",
       ...certificatePin(q),
     };
     if (kind === "vless") {
       const security = (q.get("security") || "").toLowerCase();
       return {
         ...base,
+        unsupportedOptions: !["", "none", "tls", "reality"].includes(security) || !["", "none"].includes(q.get("encryption") || ""),
         uuid: safeDecode(u.username),
         tls: security === "tls" || security === "reality",
         reality: security === "reality",
         sni: q.get("sni") || q.get("serverName") || "",
         flow: q.get("flow") || "",
-        network: (q.get("type") || "tcp").toLowerCase(),
-        path: q.get("path") || "",
-        host: q.get("host") || "",
-        serviceName: q.get("serviceName") || "",
+        ...uriTransport(q),
         mode: q.get("mode") || "",
         pbk: q.get("pbk") || "",
         sid: q.get("sid") || "",
@@ -2905,11 +2988,11 @@ function parseLink(link) {
         packetEncoding: q.get("packetEncoding") || "",
       };
     }
-    if (kind === "anytls") return { ...base, password: safeDecode(u.username), tls: true, sni: q.get("sni") || "" };
+    if (kind === "anytls") return { ...base, password: uriPassword(u), tls: true, sni: q.get("sni") || "" };
     if (kind === "hysteria2" || kind === "hy2") {
       return {
         ...base, kind: "hy2",
-        password: safeDecode(u.username),
+        password: uriPassword(u),
         tls: true,
         sni: q.get("sni") || "",
         obfs: q.get("obfs") || "",
@@ -2929,34 +3012,49 @@ function parseLink(link) {
       if (!tuicUuid || !tuicPassword) return null;
       return { ...base, uuid: tuicUuid, password: tuicPassword, tls: true, sni: q.get("sni") || "", congestion: q.get("congestion_control") || "bbr", relay: q.get("udp_relay_mode") || "native" };
     }
-    if (kind === "trojan") return { ...base, password: safeDecode(u.username), tls: true, sni: q.get("sni") || "" };
+    if (kind === "trojan") return { ...base, ...uriTransport(q), password: uriPassword(u), tls: true, sni: q.get("sni") || "" };
     if (kind === "socks5" || kind === "socks") return { ...base, kind: "socks5", username: safeDecode(u.username), password: safeDecode(u.password), tls: false, sni: "" };
     if (kind === "ss") {
       let user = safeDecode(u.username);
       if (u.password) user = `${user}:${safeDecode(u.password)}`;
-      if (!user.includes(":")) user = safeDecode(atob(user));
+      if (!user.includes(":")) user = decodeBase64(user.replace(/-/g, "+").replace(/_/g, "/"));
       const idx = user.indexOf(":");
       if (idx < 1) return null;
-      return { ...base, method: user.slice(0, idx), password: user.slice(idx + 1), tls: false, sni: "" };
+      return { ...base, method: user.slice(0, idx), password: user.slice(idx + 1), tls: false, sni: "", unsupportedOptions: Boolean(q.get("plugin")) };
     }
     return null;
   } catch { return null; }
 }
 
+function vmessConfig(link) {
+  const hash = link.indexOf("#");
+  return JSON.parse(decodeBase64(link.slice(8, hash < 0 ? undefined : hash).replace(/-/g, "+").replace(/_/g, "/")));
+}
+
 function parseVmess(link) {
   try {
-    const raw = decodeBase64(link.slice("vmess://".length));
-    const j = JSON.parse(raw);
-    const port = Number(j.port || 443);
-    if (!j.add || !j.id || !port) return null;
+    const j = vmessConfig(link);
+    if (!j || typeof j !== "object" || Array.isArray(j)) return null;
+    for (const field of ["ps", "add", "id", "scy", "tls", "sni", "host", "net", "path", "alpn", "fp", "type"]) {
+      if (j[field] !== undefined && typeof j[field] !== "string") return null;
+    }
+    for (const field of ["port", "aid"]) {
+      if (j[field] !== undefined && typeof j[field] !== "string" && typeof j[field] !== "number") return null;
+    }
+    const port = Number(j.port ?? 443);
+    const alterId = Number(j.aid ?? 0);
+    const server = addressHost(j.add);
+    if (!server || !j.id || !Number.isInteger(port) || port < 1 || port > 65535 ||
+        !Number.isInteger(alterId) || alterId < 0 || alterId > 65535) return null;
     return {
-      kind: "vmess", server: j.add, port,
+      kind: "vmess", server, port,
       name: j.ps || `VMess-${j.add}`,
-      uuid: j.id, alterId: Number(j.aid || 0), cipher: j.scy || "auto",
-      tls: String(j.tls || "") === "tls", sni: j.sni || j.host || "",
-      network: (j.net || "tcp").toLowerCase(), path: j.path || "", host: j.host || "",
-      serviceName: j.path || "", mode: "",
-      insecure: false, pin: "",
+      uuid: j.id, alterId, cipher: j.scy || "auto",
+      tls: String(j.tls || "").toLowerCase() === "tls", sni: j.sni || j.host || "",
+      network: transportName(j.net), path: j.path || "", host: j.host || "",
+      serviceName: j.path || "", mode: "", alpn: j.alpn || "", fp: j.fp || "",
+      unsupportedOptions: Boolean(j.type && j.type !== "none"),
+      insecure: hasInsecureFlag(new URLSearchParams(j)), pin: "",
     };
   } catch { return null; }
 }
@@ -2967,6 +3065,17 @@ function hasInsecureFlag(q) {
 }
 
 /* ---------------- 订阅格式 ---------------- */
+
+function isOttoUserAgent(ua) {
+  return OTTO_UA_RE.test(ua || "");
+}
+
+function shouldIncludeOtter(request, url) {
+  const opt = (url.searchParams.get("otter") || "").trim().toLowerCase();
+  if (opt === "0" || opt === "off" || opt === "false" || opt === "none") return false;
+  if (opt === "1" || opt === "on" || opt === "embed" || opt === "true") return true;
+  return isOttoUserAgent(request.headers.get("User-Agent"));
+}
 
 function formatOf(request, url) {
   const u = url || new URL(request.url);
@@ -2980,9 +3089,8 @@ function formatOf(request, url) {
   if (u.searchParams.has("singbox") || u.searchParams.has("sing-box")) return "singbox";
   if (u.searchParams.has("b64") || u.searchParams.has("base64")) return "base64";
   const ua = (request.headers.get("User-Agent") || "").toLowerCase();
-  // OTTO 是基于 mihomo 的 Clash 客户端，额外用 otter-client 二级内核跑 otter:// 节点：
-  // 给它 Clash YAML，并把 otter 链接嵌进同一份订阅（见 toClash 的 embedOtter）。
-  if (ua.includes("otto")) return "clash";
+  // OTTO X uses Clash YAML plus its own embedded invitation block.
+  if (isOttoUserAgent(ua)) return "clash";
   if (ua.includes("clash") || ua.includes("mihomo") || ua.includes("meta")) return "clash";
   if (ua.includes("sing-box") || ua.includes("singbox")) return "singbox";
   return "base64";
@@ -3029,60 +3137,62 @@ function snellCaps(request, url) {
 function subResponse(nodes, request, extraHeaders) {
   const url = new URL(request.url);
   const format = formatOf(request, url);
-  const headers = { ...corsHeaders(), "cache-control": "no-store, max-age=0", "profile-update-interval": "6", ...(extraHeaders || {}) };
-  const caps = snellCaps(request, url);
-  if (format === "clash") {
-    const ua = (request.headers.get("User-Agent") || "").toLowerCase();
-    const otterOpt = (url.searchParams.get("otter") || "").toLowerCase();
-    // ?otter=off 可关掉内嵌（排查用）；OTTO 或显式 ?otter=1/embed 时内嵌。
-    const embedOtter = otterOpt === "off" || otterOpt === "0" ? false
-      : (ua.includes("otto") || otterOpt === "1" || otterOpt === "embed" || otterOpt === "on");
-    const built = toClash(nodes, caps, { embedOtter });
-    return builtFormatResponse(format, built, headers, "text/yaml; charset=utf-8", nodes.length);
-  }
+  // Even explicit formats depend on UA capabilities (Otter and Snell).
+  const headers = { ...corsHeaders(), "cache-control": "no-store, max-age=0", "profile-update-interval": "6", ...(extraHeaders || {}), vary: "User-Agent" };
   if (format === "singbox") {
-    const built = toSingbox(nodes, caps);
+    // No UA or query override can create a sing-box Otter outbound.
+    const built = toSingbox(nodes, snellCaps(request, url));
     return builtFormatResponse(format, built, headers, "application/json; charset=utf-8", nodes.length);
   }
-  if (format === "links") {
-    // 原样输出所有链接行：Surge 的 snell 行、otter:// 邀请链接、标准节点 URI。
-    // 客户端不支持的行会被它自己忽略，这里不做裁剪，便于手动分发。
-    const lines = nodes.map((n) => String(n.link || "").trim()).filter(Boolean);
-    return new Response(lines.join("\n") + (lines.length ? "\n" : ""), { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  const includeOtter = shouldIncludeOtter(request, url);
+  if (format === "clash") {
+    const built = toClash(nodes, snellCaps(request, url), { embedOtter: includeOtter });
+    return builtFormatResponse(format, built, headers, "text/yaml; charset=utf-8", nodes.length);
   }
-  // base64 是 v2ray 系格式（v2rayN/Shadowrocket 等），只能装标准 URI：
-  // Surge 的 snell 行和 otter:// 会让解析器把整份订阅当成一个坏节点（v2rayN 会显示
-  // 一条 Custom、端口 0），所以默认剔除；需要 otter 链接时显式加 ?otter=1。
-  const withOtter = url.searchParams.get("otter") === "1";
-  const uriNodes = nodes.filter((n) => {
-    const link = String(n.link || "");
-    if (!link.includes("://")) return false;
-    if (/^otter:\/\//i.test(link)) return withOtter;
-    return true;
-  });
-  return new Response(encodeBase64(uriNodes.map((n) => n.link).join("\n")), { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  // Raw links can carry Surge Snell lines; base64 is a URI-only subscription.
+  // Apply the same Otter policy in a single pass without parsing any URIs.
+  const lines = [];
+  let omitted = 0;
+  const snellOpt = (url.searchParams.get("snell") || "").toLowerCase();
+  const uriOnly = format === "base64" || snellOpt === "off" || snellOpt === "0" || snellOpt === "none";
+  for (const node of nodes) {
+    const link = String(node.link || "").trim();
+    if (!link) continue;
+    if ((URI_LINK_RE.test(link) ? LINK_CONTROL_RE : SNELL_CONTROL_RE).test(link) || (!includeOtter && OTTER_LINK_RE.test(link)) || (uriOnly && !URI_LINK_RE.test(link))) {
+      omitted += 1;
+      continue;
+    }
+    lines.push(link);
+  }
+  if (omitted) headers["x-unsupported-nodes"] = String(omitted);
+  const text = lines.join("\n");
+  const body = format === "links" ? text + (lines.length ? "\n" : "") : encodeBase64(text);
+  return new Response(body, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
 }
 
-// 目标格式表达不了的节点（xhttp、证书指纹等）只跳过该节点并在头部标注数量。
-// 整份订阅 501 会让客户端连可用节点都加载不出来（Clash 直接显示订阅无效），
-// 所以只有"一个可表达的节点都没有"时才是错误；跳过不等于降级，不会削弱任何节点。
+// Conversion failures remain explicit if nothing is representable. Deliberate
+// UA-policy omissions alone, like a genuinely empty machine, are a valid empty sub.
 function builtFormatResponse(format, built, headers, contentType, total) {
-  // 机器本来就没有节点：返回空列表是正常状态，不是格式错误。
-  if (!(built.count + (built.embeddedCount || 0)) && total) return unsupportedResponse(format, built.unsupported);
+  const omitted = built.omittedCount || 0;
+  const unsupported = built.unsupported.length + omitted;
   const out = { ...headers, "content-type": contentType };
-  if (built.unsupported.length) out["x-unsupported-nodes"] = String(built.unsupported.length);
+  if (unsupported) out["x-unsupported-nodes"] = String(unsupported);
+  if (!(built.count + (built.embeddedCount || 0)) && total > omitted) return unsupportedResponse(format, built.unsupported, out);
   return new Response(built.text, { headers: out });
 }
 
-function unsupportedResponse(format, nodes) {
-  // SW-04/SW-07：目标格式表达不了的能力明确拒绝，不退化成跳过验证或 TCP。
-  return json(
-    { ok: false, error: "format cannot represent node", format, nodes: nodes.slice(0, 20), hint: "使用 ?format=base64 保留原始链接" },
-    501,
-  );
+function unsupportedResponse(format, nodes, headers) {
+  // SW-04/SW-07: do not silently weaken TLS or turn unknown transports into TCP.
+  return new Response(JSON.stringify(
+    { ok: false, error: "format cannot represent node", format, nodes: nodes.slice(0, 20), hint: "使用 ?format=base64 保留原始链接；Otter 仅支持 OTTO X，手动导出可加 &otter=1" },
+  ), { status: 501, headers: { ...headers, "content-type": "application/json; charset=utf-8" } });
 }
 
-function yamlString(value) { return JSON.stringify(String(value == null ? "" : value)); }
+function yamlString(value) {
+  // YAML treats literal NEL/LS/PS as line breaks, even in JSON-style quotes.
+  return JSON.stringify(String(value == null ? "" : value)).replace(/[\u007f-\u009f\u{2028}\u{2029}￾￿]/gu,
+    (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+}
 
 // Clash/Mihomo 与 sing-box 都要求代理名唯一，重复名会让整份配置校验失败
 // （mihomo: "proxy X is the duplicate name"），订阅于是完全无法识别。
@@ -3096,9 +3206,35 @@ function displayNodeName(node, proxy) {
 function uniqueNodeName(value, used) {
   const base = String(value).trim() || "node";
   let name = base;
-  for (let suffix = 2; used.has(name); suffix += 1) name = `${base} (${suffix})`;
-  used.add(name);
+  let suffix = used.get(base) || 2;
+  while (used.has(name)) name = `${base} (${suffix++})`;
+  used.set(base, suffix);
+  used.set(name, 2);
   return name;
+}
+
+function unsupportedTransport(proxy) {
+  return ["vless", "vmess", "trojan"].includes(proxy.kind) && !["tcp", "ws", "grpc"].includes(proxy.network);
+}
+
+function invalidSnellPsk(proxy) {
+  if (proxy.kind !== "snell" || proxy.version !== 6) return false;
+  const bytes = TEXT_ENCODER.encode(proxy.psk).byteLength;
+  return bytes < 12 || bytes > 255;
+}
+
+function unsupportedSettings(proxy) {
+  if (proxy.unsupportedOptions || invalidSnellPsk(proxy)) return true;
+  if (["vless", "vmess", "tuic"].includes(proxy.kind) && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(proxy.uuid)) return true;
+  if (["trojan", "anytls", "hy2"].includes(proxy.kind) && !proxy.password) return true;
+  if (proxy.reality && (!/^[a-z0-9_-]{43}$/i.test(proxy.pbk) || !/^(?:[0-9a-f]{2}){0,8}$/i.test(proxy.sid))) return true;
+  if (proxy.kind === "hy2" && proxy.obfs && (proxy.obfs !== "salamander" || !proxy.obfsPassword)) return true;
+  if (proxy.kind === "tuic" && (!["cubic", "bbr", "new_reno"].includes(proxy.congestion) || !["native", "quic"].includes(proxy.relay))) return true;
+  return proxy.kind === "vmess" && !["auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"].includes(proxy.cipher);
+}
+
+function alpnValues(proxy) {
+  return String(proxy.alpn || "").split(/[,\s]+/).filter(Boolean);
 }
 
 function toClash(nodes, caps, opts) {
@@ -3107,27 +3243,25 @@ function toClash(nodes, caps, opts) {
   const otterLinks = [];
   const names = [];
   const unsupported = [];
-  const usedNames = new Set();
+  // Proxy and group names share a namespace, including the core's built-ins.
+  const usedNames = new Map(["PROXY", "自动选择", "DIRECT", "REJECT", "GLOBAL"].map((name) => [name, 2]));
   let count = 0;
+  let omittedCount = 0;
   for (const node of nodes) {
-    const p = node.proxy || cachedParseLink(node.link);
-    if (!p) continue;
+    const p = cachedParseLink(node.link);
+    if (!p) { unsupported.push(String(node.name || "invalid node")); continue; }
     const displayName = displayNodeName(node, p);
+    if (p.kind === "otter") {
+      if (embedOtter) otterLinks.push(String(node.link || "").trim());
+      else omittedCount += 1;
+      continue;
+    }
     if (p.invalidPin || (p.pin && (!p.tls || !["vless", "anytls", "hy2", "tuic", "trojan"].includes(p.kind))) ||
         (p.packetEncoding && !["xudp", "packetaddr", "packet"].includes(p.packetEncoding))) {
       unsupported.push(displayName);
       continue;
     }
-    // otter 是 otter-proxy 私有协议，Clash/Mihomo 没有对应 type；进订阅会让整份配置
-    // 校验失败，所以只保留在 base64/v2ray 目标的原始链接里。
-    if (p.kind === "otter") {
-      // Mihomo 没有 otter 出站类型，但 OTTO 会从订阅正文里提取 otter:// 并交给
-      // otter-client 二级内核。按需内嵌，普通 Clash 客户端仍然只看到 proxies。
-      if (embedOtter) otterLinks.push(String(node.link || "").trim());
-      else unsupported.push(displayName);
-      continue;
-    }
-    if (p.network === "xhttp" || p.network === "xhttp-reality" || (p.kind === "vless" && p.mode && p.network === "xhttp")) {
+    if (unsupportedTransport(p) || unsupportedSettings(p)) {
       unsupported.push(displayName);
       continue;
     }
@@ -3159,6 +3293,7 @@ function toClash(nodes, caps, opts) {
       if (p.flow) lines.push(`    flow: ${yamlString(p.flow)}`);
       lines.push(`    tls: ${p.tls ? "true" : "false"}`);
       if (p.sni) lines.push(`    servername: ${yamlString(p.sni)}`);
+      if (p.insecure) lines.push("    skip-cert-verify: true");
       if (p.network === "ws") {
         lines.push("    network: ws");
         lines.push("    ws-opts:");
@@ -3176,7 +3311,6 @@ function toClash(nodes, caps, opts) {
         lines.push(`    client-fingerprint: ${yamlString(p.fp || "chrome")}`);
       }
       if (p.pin) lines.push(`    fingerprint: ${yamlString(p.pin)}`);
-      if (p.insecure) lines.push("    skip-cert-verify: true");
     } else if (p.kind === "anytls") {
       lines.push(`    password: ${yamlString(p.password)}`);
       if (p.sni) lines.push(`    sni: ${yamlString(p.sni)}`);
@@ -3185,7 +3319,9 @@ function toClash(nodes, caps, opts) {
     } else if (p.kind === "hy2") {
       lines.push(`    password: ${yamlString(p.password)}`);
       if (p.sni) lines.push(`    sni: ${yamlString(p.sni)}`);
-      lines.push("    alpn:"); lines.push("      - h3");
+      const alpn = alpnValues(p);
+      lines.push("    alpn:");
+      for (const value of alpn.length ? alpn : ["h3"]) lines.push(`      - ${yamlString(value)}`);
       if (p.obfs) { lines.push(`    obfs: ${yamlString(p.obfs)}`); if (p.obfsPassword) lines.push(`    obfs-password: ${yamlString(p.obfsPassword)}`); }
       if (p.pin) lines.push(`    fingerprint: ${yamlString(p.pin)}`);
       if (p.insecure) lines.push("    skip-cert-verify: true");
@@ -3193,9 +3329,11 @@ function toClash(nodes, caps, opts) {
       lines.push(`    uuid: ${yamlString(p.uuid)}`);
       lines.push(`    password: ${yamlString(p.password)}`);
       if (p.sni) lines.push(`    sni: ${yamlString(p.sni)}`);
-      lines.push("    alpn:"); lines.push("      - h3");
-      lines.push("    congestion-controller: bbr");
-      lines.push("    udp-relay-mode: native");
+      const alpn = alpnValues(p);
+      lines.push("    alpn:");
+      for (const value of alpn.length ? alpn : ["h3"]) lines.push(`      - ${yamlString(value)}`);
+      lines.push(`    congestion-controller: ${yamlString(p.congestion || "bbr")}`);
+      lines.push(`    udp-relay-mode: ${yamlString(p.relay || "native")}`);
       if (p.pin) lines.push(`    fingerprint: ${yamlString(p.pin)}`);
       if (p.insecure) lines.push("    skip-cert-verify: true");
     } else if (p.kind === "trojan") {
@@ -3203,6 +3341,12 @@ function toClash(nodes, caps, opts) {
       if (p.sni) lines.push(`    sni: ${yamlString(p.sni)}`);
       if (p.pin) lines.push(`    fingerprint: ${yamlString(p.pin)}`);
       if (p.insecure) lines.push("    skip-cert-verify: true");
+      if (p.network === "ws") {
+        lines.push("    network: ws", "    ws-opts:", `      path: ${yamlString(p.path || "/")}`);
+        if (p.host) lines.push("      headers:", `        Host: ${yamlString(p.host)}`);
+      } else if (p.network === "grpc") {
+        lines.push("    network: grpc", "    grpc-opts:", `      grpc-service-name: ${yamlString(p.serviceName || p.path || "")}`);
+      }
     } else if (p.kind === "ss") {
       lines.push(`    cipher: ${yamlString(p.method)}`);
       lines.push(`    password: ${yamlString(p.password)}`);
@@ -3215,6 +3359,7 @@ function toClash(nodes, caps, opts) {
       lines.push(`    cipher: ${yamlString(p.cipher || "auto")}`);
       lines.push(`    tls: ${p.tls ? "true" : "false"}`);
       if (p.sni) lines.push(`    servername: ${yamlString(p.sni)}`);
+      if (p.insecure) lines.push("    skip-cert-verify: true");
       if (p.network === "ws") {
         lines.push("    network: ws");
         lines.push("    ws-opts:");
@@ -3226,6 +3371,11 @@ function toClash(nodes, caps, opts) {
         lines.push(`      grpc-service-name: ${yamlString(p.serviceName || p.path || "")}`);
       }
     }
+    if (p.tls && !["hy2", "tuic"].includes(p.kind) && p.alpn) {
+      lines.push("    alpn:");
+      for (const value of alpnValues(p)) lines.push(`      - ${yamlString(value)}`);
+    }
+    if (p.tls && p.fp && !p.reality) lines.push(`    client-fingerprint: ${yamlString(p.fp)}`);
   }
   if (!count) {
     // 空订阅也要给出合法配置，否则客户端会整份加载失败。
@@ -3234,7 +3384,7 @@ function toClash(nodes, caps, opts) {
       emptyLines.push("x-otter: |");
       for (const link of otterLinks) emptyLines.push(`  ${link}`);
     }
-    return { text: emptyLines.join("\n") + "\n", unsupported, count, embeddedCount: otterLinks.length };
+    return { text: emptyLines.join("\n") + "\n", unsupported, count, omittedCount, embeddedCount: otterLinks.length };
   }
   // Clash Verge / Mihomo 的"代理"页只展示 proxy-groups，没有组就显示"未获取到代理信息"。
   lines.push("proxy-groups:");
@@ -3258,23 +3408,23 @@ function toClash(nodes, caps, opts) {
     lines.push("x-otter: |");
     for (const link of otterLinks) lines.push(`  ${link}`);
   }
-  return { text: lines.join("\n") + "\n", unsupported, count, embeddedCount: otterLinks.length };
+  return { text: lines.join("\n") + "\n", unsupported, count, omittedCount, embeddedCount: otterLinks.length };
 }
 
 function toSingbox(nodes, caps) {
   const outbounds = [];
   const unsupported = [];
-  const usedNames = new Set();
+  const usedNames = new Map();
   for (const node of nodes) {
-    const p = node.proxy || cachedParseLink(node.link);
-    if (!p) continue;
+    const p = cachedParseLink(node.link);
+    if (!p) { unsupported.push(String(node.name || "invalid node")); continue; }
     const displayName = displayNodeName(node, p);
     if (p.kind === "otter") { unsupported.push(displayName); continue; }
     // Snell：sing-box 的 snell 出站只接受 version 4/6（v5 服务端按 4 发出），
     // 且需要 sing-box 1.14+；能力不足时跳过该节点，不降级也不整份报错。
     if (p.kind === "snell") {
       const maxVersion = caps && caps.singboxSnellMax != null ? caps.singboxSnellMax : 0;
-      if (!maxVersion || p.version > maxVersion) { unsupported.push(displayName); continue; }
+      if (!maxVersion || p.version < 4 || p.version > maxVersion || invalidSnellPsk(p) || p.unsupportedOptions) { unsupported.push(displayName); continue; }
       outbounds.push({
         type: "snell",
         tag: uniqueNodeName(displayName, usedNames),
@@ -3288,12 +3438,14 @@ function toSingbox(nodes, caps) {
     // Baseline sing-box 1.14 has only SPKI pinning, which is not a certificate hash.
     // Do not emit the 1.15+ certificate_sha256 field to unversioned/1.14 clients.
     if (p.pin || p.invalidPin || (p.packetEncoding && !["xudp", "packetaddr", "packet"].includes(p.packetEncoding))) { unsupported.push(displayName); continue; }
-    // SW-07：sing-box 该版本不保证支持 xhttp 传输，明确拒绝，不降级成 tcp。
-    if (p.kind === "vless" && (p.network === "xhttp" || p.network === "xhttp-reality")) { unsupported.push(displayName); continue; }
+    // Unknown transports and incomplete Reality must never silently become TCP/TLS.
+    if (unsupportedTransport(p) || unsupportedSettings(p)) { unsupported.push(displayName); continue; }
     const tag = uniqueNodeName(displayName, usedNames);
     const tls = { enabled: true };
     if (p.sni) tls.server_name = p.sni;
     if (p.insecure) tls.insecure = true;
+    if (p.alpn) tls.alpn = alpnValues(p);
+    if (p.fp) tls.utls = { enabled: true, fingerprint: p.fp };
     if (p.reality && p.pbk) {
       tls.utls = { enabled: true, fingerprint: p.fp || "chrome" };
       tls.reality = { enabled: true, public_key: p.pbk, short_id: p.sid || "" };
@@ -3319,7 +3471,14 @@ function toSingbox(nodes, caps) {
     } else if (p.kind === "tuic") {
       outbounds.push({ type: "tuic", tag, server: p.server, server_port: p.port, uuid: p.uuid, password: p.password, congestion_control: p.congestion || "bbr", udp_relay_mode: p.relay || "native", tls });
     } else if (p.kind === "trojan") {
-      outbounds.push({ type: "trojan", tag, server: p.server, server_port: p.port, password: p.password, tls });
+      const o = { type: "trojan", tag, server: p.server, server_port: p.port, password: p.password, tls };
+      if (p.network === "ws") {
+        o.transport = { type: "ws", path: p.path || "/" };
+        if (p.host) o.transport.headers = { Host: p.host };
+      } else if (p.network === "grpc") {
+        o.transport = { type: "grpc", service_name: p.serviceName || p.path || "" };
+      }
+      outbounds.push(o);
     } else if (p.kind === "ss") {
       outbounds.push({ type: "shadowsocks", tag, server: p.server, server_port: p.port, method: p.method, password: p.password });
     } else if (p.kind === "socks5") {
@@ -3344,28 +3503,46 @@ function toSingbox(nodes, caps) {
 
 /* ---------------- 请求/编码/响应工具 ---------------- */
 
-async function readLimitedText(request, limit) {
+async function readLimitedText(request, limit, signal) {
+  const cancelBody = () => { request.body?.cancel().catch(() => {}); };
   const declared = Number(request.headers.get("content-length") || "");
-  if (Number.isFinite(declared) && declared > limit) return { text: "", tooLarge: true };
-  if (!request.body) return { text: "", tooLarge: false };
-  const reader = request.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) {
-      try { await reader.cancel(); } catch { /* 已超限，取消读取 */ }
-      return { text: "", tooLarge: true };
-    }
-    chunks.push(value);
+  if (Number.isFinite(declared) && declared > limit) {
+    cancelBody();
+    return { text: "", tooLarge: true };
   }
+  if (!request.body) return { text: "", tooLarge: false };
+  if (signal?.aborted) {
+    cancelBody();
+    throw new Error("body_read_aborted");
+  }
+  const reader = request.body.getReader();
+  // Do not await cancellation: an upstream cancel hook may itself never settle.
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
+  let size = 0;
   let text = "";
-  for (const c of chunks) text += decoder.decode(c, { stream: true });
-  text += decoder.decode();
-  return { text, tooLarge: false };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal?.aborted) throw new Error("body_read_aborted");
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        cancel();
+        return { text: "", tooLarge: true };
+      }
+      // Decode incrementally rather than retaining every binary chunk as well.
+      text += decoder.decode(value, { stream: true });
+    }
+    return { text: text + decoder.decode(), tooLarge: false };
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
 }
 
 function checkToken(actual, expected) {
@@ -3396,6 +3573,7 @@ function decodeBase64(text) {
   return TEXT_DECODER.decode(bytes);
 }
 function encodeBase64(text) {
+  if (!text) return "";
   const bytes = TEXT_ENCODER.encode(text);
   let out = "";
   for (let i = 0; i < bytes.length; i += B64_CHUNK) {

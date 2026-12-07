@@ -13,7 +13,6 @@ const ARTIFACT_TTL = 7 * 24 * 60 * 60;
 const ID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MACHINE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 async function mapLimit(items, limit, fn) {
   const length = items.length;
   if (!length) return [];
@@ -65,7 +64,9 @@ function validName(value) {
   return typeof value === "string" && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value) && value.isWellFormed();
 }
 function validLink(value) {
-  return typeof value === "string" && value.length > 0 && value.length <= MAX_LINK && !/[\x00-\x20\x7f]/.test(value) && value.isWellFormed();
+  if (typeof value !== "string" || !value || value.length > MAX_LINK || !value.isWellFormed() || /[\x00-\x08\x0a-\x1f\x7f\u0085\u{2028}\u{2029}]/u.test(value)) return false;
+  // URI whitespace is never structural; Surge Snell lines use spaces/tabs.
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? !/\s/.test(value) : /^[^=]+?=\s*snell\s*,/i.test(value);
 }
 function sourceIds(value) {
   if (!Array.isArray(value) || !value.length || value.length > MAX_SOURCES || new Set(value).size !== value.length) fail(422, "invalid_source_ids");
@@ -167,7 +168,7 @@ async function refresh(record, env, kv, deps) {
     const text = await fetchRemoteSubscription(record.url, env.SOURCE_ALLOWED_HOSTS, { readLimitedText: deps.readLimitedText, maxBytes: MAX_BODY, timeoutMs: 5000 });
     let decoded = text.trim();
     // Only URI lists or UTF-8 base64 URI lists are supported in the first slice.
-    if (!decoded.includes("://")) {
+    if (!decoded.includes("://") && !/^[^\r\n=]+=\s*snell\s*,/im.test(decoded)) {
       const compact = decoded.replace(/\s+/g, "");
       if (!compact || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) fail(422, "unsupported_source_format");
       try {
@@ -196,31 +197,16 @@ async function pipelineRecord(data, kv, old) {
   const now = new Date().toISOString();
   return { ...record, schema_version: SCHEMA, id: old?.id || crypto.randomUUID(), created_at: old?.created_at || now, updated_at: now };
 }
-function renamedLink(node) {
-  // The legacy base64 formatter reads link directly; reflect renamed tags in all formats.
-  if (/^vmess:\/\//i.test(node.link)) return node.link; // VMess uses JSON ps; handled below.
-  const fragment = node.link.indexOf("#");
-  return (fragment === -1 ? node.link : node.link.slice(0, fragment)) + "#" + encodeURIComponent(node.name);
-}
-function outputNodes(nodes) {
+function outputNodes(nodes, deps) {
   return nodes.map((node) => {
     if (!validName(node.name)) fail(422, "invalid_node_name");
     if (!validLink(node.link)) fail(422, "invalid_node_link");
-    if (/^vmess:\/\//i.test(node.link)) {
-      // Do not alter VMess transport fields. Only update the display name.
-      try {
-        const body = node.link.slice(8).split("#")[0].replace(/-/g, "+").replace(/_/g, "/");
-        const parsed = JSON.parse(decoder.decode(Uint8Array.from(atob(body), (c) => c.charCodeAt(0))));
-        parsed.ps = node.name;
-        const encoded = encoder.encode(JSON.stringify(parsed));
-        let outB64 = "";
-        for (let i = 0; i < encoded.length; i += 0x6000) {
-          outB64 += btoa(String.fromCharCode.apply(null, encoded.subarray(i, Math.min(i + 0x6000, encoded.length))));
-        }
-        return { ...node, link: "vmess://" + outB64 };
-      } catch { fail(422, "invalid_vmess_link"); }
-    }
-    return { ...node, link: renamedLink(node) };
+    // Share UTF-8/base64url VMess renaming and the bounded parse cache with v1.
+    let link;
+    try { link = deps.namedLink(node.link, node.name); }
+    catch (error) { fail(422, /^vmess:\/\//i.test(node.link) ? "invalid_vmess_link" : error.message === "invalid_node_name" ? "invalid_node_name" : "invalid_node_link"); }
+    if (!validLink(link)) fail(422, "invalid_node_link");
+    return { ...node, link };
   });
 }
 async function compose(data, request, env, kv, deps) {
@@ -235,7 +221,7 @@ async function compose(data, request, env, kv, deps) {
     applyPipeline([], config.operators);
   }
   const format = data.format ?? "base64";
-  if (!["base64", "clash", "singbox"].includes(format)) fail(422, "invalid_format");
+  if (!["base64", "links", "clash", "singbox"].includes(format)) fail(422, "invalid_format");
   const sourceResults = await mapLimit(config.source_ids, 8, async (key) => {
     try {
       const source = await get(kv, "source", key);
@@ -250,20 +236,25 @@ async function compose(data, request, env, kv, deps) {
     nodes.push(...result.nodes);
     if (nodes.length > MAX_NODES) fail(413, "combined_node_limit");
   }
-  nodes = outputNodes(applyPipeline(nodes, config.operators));
+  nodes = outputNodes(applyPipeline(nodes, config.operators), deps);
   const url = new URL(request.url);
+  const otter = url.searchParams.get("otter");
+  const snell = url.searchParams.get("snell");
   url.search = "";
   url.searchParams.set("format", format);
-  const response = deps.subResponse(nodes, new Request(url, { method: "GET" }), { "x-nodes": String(nodes.length) });
+  if (otter !== null) url.searchParams.set("otter", otter);
+  if (snell !== null) url.searchParams.set("snell", snell);
+  const response = deps.subResponse(nodes, new Request(url, { headers: { "user-agent": request.headers.get("user-agent") || "" } }), { "x-nodes": String(nodes.length) });
   // Formatter errors remain an explicit error, never a successful artifact.
-  if (!response.ok) return reply(await response.json(), response.status);
+  const variantHeaders = { vary: "User-Agent", ...(response.headers.has("x-unsupported-nodes") ? { "x-unsupported-nodes": response.headers.get("x-unsupported-nodes") } : {}) };
+  if (!response.ok) return reply(await response.json(), response.status, variantHeaders);
   const body = await response.text();
   const bytes = encoder.encode(body).byteLength;
   if (bytes > MAX_ARTIFACT) fail(413, "artifact_too_large");
   const hash = await deps.sha256Hex(body);
   const artifact = { schema_version: SCHEMA, id: crypto.randomUUID(), format, hash, bytes, node_count: nodes.length, source_ids: config.source_ids, created_at: new Date().toISOString(), content_type: response.headers.get("content-type"), unsupported_nodes: Number(response.headers.get("x-unsupported-nodes") || 0), body };
   if (data.persist) await put(kv, "artifact", artifact, { expirationTtl: ARTIFACT_TTL });
-  return reply({ ok: true, persisted: Boolean(data.persist), artifact: { ...artifact, expires_in: data.persist ? ARTIFACT_TTL : null } });
+  return reply({ ok: true, persisted: Boolean(data.persist), artifact: { ...artifact, expires_in: data.persist ? ARTIFACT_TTL : null } }, 200, variantHeaders);
 }
 
 export async function handleV2(request, env, deps) {

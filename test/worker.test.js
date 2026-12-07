@@ -60,7 +60,7 @@ const reader = { authorization: `Bearer ${READ}` };
 
 const LINKS = [
   "vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?encryption=none&security=tls&sni=a.example&type=ws&path=%2Fws&host=a.example#A-WS-CDN",
-  "vless://11111111-2222-3333-4444-555555555555@2.2.2.2:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.bing.com&fp=chrome&pbk=PUBKEY&sid=abcd&type=tcp#B-Reality",
+  "vless://11111111-2222-3333-4444-555555555555@2.2.2.2:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.bing.com&fp=chrome&pbk=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq&sid=abcd&type=tcp#B-Reality",
   "anytls://pw@3.3.3.3:443?sni=c.example#C-AnyTLS",
   "hysteria2://pw@4.4.4.4:8443?sni=d.example&insecure=1&obfs=salamander&obfs-password=xyz#D-HY2",
   "tuic://uuid:pw@5.5.5.5:443?congestion_control=bbr&alpn=h3&sni=e.example&allow_insecure=1#E-TUIC",
@@ -364,7 +364,7 @@ test("clash output ships proxy groups so clients can list and select nodes", asy
 
 test("grpc serviceName and hysteria obfs survive format conversion", async () => {
   const env = makeEnv();
-  const grpc = "vless://11111111-2222-3333-4444-555555555555@8.8.8.8:443?encryption=none&security=reality&sni=www.bing.com&fp=chrome&pbk=PUB&sid=ab&type=grpc&serviceName=svc-name#GRPC";
+  const grpc = "vless://11111111-2222-3333-4444-555555555555@8.8.8.8:443?encryption=none&security=reality&sni=www.bing.com&fp=chrome&pbk=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq&sid=ab&type=grpc&serviceName=svc-name#GRPC";
   const hy = "hysteria2://pw@9.9.9.9:8443?sni=h.example&obfs=salamander&obfs-password=secret#HY";
   await reportLinks(env, "sgw", [grpc, hy]);
   const sb = await (await call(env, "GET", `/sub/sgw/${READ}?format=singbox`)).json();
@@ -544,11 +544,11 @@ test("Otter names match between machine, aggregate, and admin node views", async
   await reportLinks(env, "fra-amd-2", [original]);
   await reportLinks(env, "sg", [original]);
 
-  const individual = await call(env, "GET", "/sub/fra-amd-2/" + READ + "?format=links");
+  const individual = await call(env, "GET", "/sub/fra-amd-2/" + READ + "?format=links&otter=1");
   assert.equal(individual.status, 200);
   assert.equal((await individual.text()).trim(), expected);
 
-  const aggregate = await call(env, "GET", "/sub/" + READ + "?format=links");
+  const aggregate = await call(env, "GET", "/sub/" + READ + "?format=links&otter=1");
   assert.equal(aggregate.status, 200);
   const aggregateLinks = (await aggregate.text()).trim().split("\n");
   assert.ok(aggregateLinks.includes(expected));
@@ -642,6 +642,12 @@ test("snell=off removes snell from every format", async () => {
   const clash = await call(env, "GET", `/sub/sgw/${READ}?format=clash&snell=off`, null, { "user-agent": "mihomo/1.19.34" });
   assert.equal(clash.status, 501, "整份订阅只有 snell 且被关掉时，明确报不支持而不是给空配置");
   assert.equal((await call(env, "GET", `/sub/sgw/${READ}?format=singbox&snell=off`)).status, 501);
+  for (const format of ["links", "base64"]) {
+    const response = await call(env, "GET", `/sub/sgw/${READ}?format=${format}&snell=off`);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "");
+    assert.equal(response.headers.get("x-unsupported-nodes"), "1");
+  }
 });
 
 test("malformed snell lines are ignored instead of breaking the report", async () => {

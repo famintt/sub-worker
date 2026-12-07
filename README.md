@@ -4,6 +4,8 @@
 
 > 解决临时隧道（如 `*.trycloudflare.com`）重启后域名变化、多机节点分散、以及不同代理客户端格式不兼容的问题。
 
+**v2.3.2：** 按客户端 `User-Agent` 精确门控 Otter 协议节点下发——仅当 UA 为 **OTTO X**（如 `OTTO/0.1.1 (clash-meta)`、`OTTO X`、`OTTO-X`）时在订阅中完整下发 Otter 节点，其他代理客户端在 `clash` / `singbox` / `base64` / `links` 所有格式下默认自动过滤 Otter 节点（仍支持 `?otter=1` / `?otter=0` 显式调试覆盖）；同时完成多轮协议边界修复与 Worker 热路径性能优化。升级说明见 [UPGRADE-v2.3.2.md](./UPGRADE-v2.3.2.md)。
+
 **v2.3.1：** Otter 节点在单机订阅、聚合订阅与 WebUI 中统一使用机器名生成标签，并同步更新分享链接片段。v2.3.0 同时修复 Manager 的 pcs 证书指纹与 Otter-only 订阅，兼容下划线机器名，补全 IPv6/XUDP，增加零 KV 能力查询和显式清空自动报告。升级说明见 [UPGRADE-v2.3.1.md](./UPGRADE-v2.3.1.md)。
 
 ---
@@ -15,7 +17,7 @@
   - **一次分页索引扫描**：避免按不同前缀重复扫描；数据超过一页时继续分页，超过安全上限或缺少 cursor 返回 503，避免发布不完整聚合结果；
   - **按索引精准读取 + 限流并发**：仅读取实际存在的 key，跳过缺失记录与已手动覆盖机器的 `report:`，并以并发上限 8 拉取；
   - **内容去重与空写跳过**：上报按 SHA-256 去重、机器顺序未变化跳过写入、静态上报密钥免查 KV；
-  - **减少重复计算**：读路径与列表计数跳过逐节点 SHA-256，解析缓存同时限制 2048 条和 512 Ki 个 key 字符，使用分块 Base64 编解码；无需新增运行时依赖。
+  - **减少重复计算**：读路径与列表计数跳过逐节点 SHA-256，解析缓存不可变，使用 O(1) LRU 淘汰，同时限制 2048 条和 512 Ki 个 key 字符，使用分块 Base64 编解码与最多 8 路并发节点 ID 计算；无需新增运行时依赖。
 - **现代化高速 WebUI（v2.2.0）**：
   - 主从双栏工作台，支持浅色 / 深色 / 跟随系统三态主题与移动端自适应；
   - 节点内存缓存秒切、本地增量状态更新（保存/新增/删除/重置不再全量重拉机器列表）、事件委托与就地 DOM 排序，彻底告别卡顿；
@@ -23,7 +25,7 @@
 - **权限分离**：独立 `ADMIN_TOKEN`（管理）、`READ_TOKEN`（只读订阅）与每机独立上报密钥（KV 仅存 SHA-256）；兼容旧共享 `TOKEN`，并支持通过 `ALLOW_LEGACY_TOKEN=0` 一键收口。
 - **多协议与多客户端适配**：
   - 自动按 `User-Agent` 或 `?format=` 输出 **Base64**、**Clash / Mihomo YAML**、**sing-box JSON** 与 **原始链接（`links`）**；
-  - 支持 `vless`（含 Reality / WS / gRPC）、`anytls`、`hysteria2`、`tuic`、`trojan`、`ss`、`socks5`、`vmess`、Surge 风格 `snell` 行以及 `otter://`（支持 OTTO 客户端在 Clash 订阅中自动内嵌）；
+  - 支持 `vless`（含 Reality / WS / gRPC）、`anytls`、`hysteria2`、`tuic`、`trojan`、`ss`、`socks5`、`vmess`、Surge 风格 `snell` 行以及 `otter://`（仅 OTTO X 支持，按 UA 或显式参数决定是否输出）；
   - 跨机器同名节点自动追加机器前缀防撞名，目标格式不支持的节点单独跳过并在 `X-Unsupported-Nodes` 响应头标注数量，绝不静默降级或拖垮整份订阅。
 - **可选 API v2**：通过 `ENABLE_V2=1` 开启，支持 inline / machine / remote 来源、`filter / rename / sort / dedupe` 流水线与 7 天 TTL 产物，详见 [UPGRADE-v2.1.0.md](./UPGRADE-v2.1.0.md)。
 - **单文件免构建部署**：根目录提供自包含的 [worker.single.js](./worker.single.js)，可直接粘贴至 Cloudflare Dashboard 部署。
@@ -42,7 +44,7 @@ Cloudflare Worker + KV (SUBS)
   ├─ GET /sub/:machine/:token    → 单机订阅（READ_TOKEN）
   └─ /api/v2/*                   → 可选来源 / 流水线 / 产物接口
         ▼
-客户端（Clash / Mihomo / OTTO / sing-box / v2rayN / Shadowrocket）
+客户端（Clash / Mihomo / OTTO X / sing-box / v2rayN / Shadowrocket）
 ```
 
 ---
@@ -161,22 +163,25 @@ pnpm exec wrangler deploy
 | 客户端 / 参数 | 输出格式 | Content-Type |
 |---|---|---|
 | 默认、v2rayN、Shadowrocket、`?format=base64` / `?b64` | Base64 URI 列表 | `text/plain; charset=utf-8` |
-| Clash、Mihomo、Meta、OTTO、`?format=clash` / `?clash` | Clash / Mihomo YAML（含 `PROXY` 与 `自动选择` 策略组） | `text/yaml; charset=utf-8` |
+| Clash、Mihomo、Meta、OTTO X、`?format=clash` / `?clash` | Clash / Mihomo YAML（含 `PROXY` 与 `自动选择` 策略组） | `text/yaml; charset=utf-8` |
 | sing-box、`?format=singbox` / `?singbox` | sing-box JSON (`outbounds`) | `application/json; charset=utf-8` |
-| `?format=links` / `?format=raw` | 纯文本逐行原始链接（含 Surge Snell 行与 `otter://`） | `text/plain; charset=utf-8` |
+| `?format=links` / `?format=raw` | 纯文本逐行链接（含 Surge Snell 行；Otter 同样受 UA / 参数控制） | `text/plain; charset=utf-8` |
 
 ### 协议与特殊能力说明
 
-- **标准 URI**：`vless://`、`anytls://`、`hysteria2://` / `hy2://`、`tuic://`、`trojan://`、`ss://`、`socks5://`、`vmess://`。
+- **标准 URI**：`vless://`、`anytls://`、`hysteria2://` / `hy2://`、`tuic://`、`trojan://`、`ss://`（SIP002 与旧式整段 Base64）、`socks5://`、`vmess://`。`raw` 按 TCP 别名处理；Trojan / VLESS / VMess 支持 WS / gRPC。保留 ALPN、TLS 指纹及 insecure 语义，国际化服务器域名按 IDNA 规范化；不支持的安全/传输选项明确跳过而不是静默降级。
 - **Snell（Surge 风格行）**：自动解析 `NAME = snell, HOST, PORT, psk=..., version=N`。
   - 明确的 Mihomo ≥ 1.19.34 核心 UA 自动允许 v6；旧版或不明核心默认最高 **v5**。确认客户端支持后可加 `?snell=6` 或 `?snell=all`；前端程序版本不会当作核心版本；
-  - sing-box 仅在 UA 明确 ≥ `1.14.0` 时输出（v5 按 `version: 4` 输出），旧版本自动跳过；
+  - sing-box 仅在 UA 明确 ≥ `1.14.0` 时输出 v4/v5/v6（v5 按 `version: 4` 输出），v1/v2/v3 与旧客户端明确跳过；v6 PSK 须为 12–255 个 UTF-8 字节，不合规时不拖垮整份结构化订阅；
   - Base64 订阅默认剔除 Snell 行以免 v2ray 系客户端解析出错；也可用 `?snell=off` 全局关闭。
 - **OTTER (`otter://`)**：
-  - OTTO 客户端自动识别为 Clash 格式并在 YAML 末尾通过 `x-otter: |` 块标量内嵌 `otter://` 链接；普通 Clash 客户端默认不内嵌（可用 `?otter=1` / `?otter=off` 显式控制）；
-  - Base64 订阅默认剔除 `otter://`，需要保留时加 `?otter=1`。
+  - 仅 **OTTO X** 支持，Clash / Mihomo / Stash / sing-box / v2rayN / Shadowrocket / Surge 等客户端均不支持。实际 UA `OTTO/0.1.1 (clash-meta)` 以及 `OTTO X`、`OTTO-X`、`OTTO_X`、独立 `OTTO` 产品标识均可识别；`BottomClient`、`Risotto` 等子串不算 OTTO；
+  - 默认仅向 OTTO X 输出：自动协商为 Clash YAML，以 `x-otter: |` 块标量内嵌邀请；显式指定 `base64` 或 `links` 时保留 `otter://` 行。其他 UA 的 Clash / Base64 / links 均隐藏 Otter；
+  - `?otter=1|on|embed|true` 可手动导出，`?otter=0|off|false|none` 强制隐藏（优先于 UA，已有查询参数时使用 `&otter=...`）。显式导出不会让其他客户端获得 Otter 协议支持；sing-box 始终不输出 Otter，只有 Otter 时仍返回 `501`；
+  - 只有 Otter、但被 UA / 参数策略隐藏时，Clash / Base64 / links 返回合法空订阅（`200`），不是转换错误。管理 API / WebUI 始终保留 Otter 节点，过滤不写回 KV；
+  - 所有订阅格式返回 `Vary: User-Agent`；省略的节点计入 `X-Unsupported-Nodes`。v2 compose 使用相同 UA / 参数策略，支持 `base64`、`links`、`clash`、`singbox`；保存后的管理产物是固定快照，不随下载 UA 重新生成。
 - **证书指纹**：识别 Manager 的 `pcs` 和 `pinSHA256`，只接受完整证书 SHA-256，Clash 输出 `fingerprint`；非法或冲突值明确拒绝转换，不丢失 pin，也不自动改为跳过验证。
-- **不兼容节点处理**：当前转换器不输出 `xhttp`，也不向基线 sing-box 1.14 输出证书指纹字段；仅跳过该节点并在响应头返回 `X-Unsupported-Nodes: <数量>`。整份订阅没有可表达节点时返回 `501`；显式内嵌的 Otter 邀请也计入可表达内容。
+- **不兼容节点处理**：当前转换器不输出 `xhttp` 等无法表示的传输，也不向基线 sing-box 1.14 输出证书指纹字段；仅跳过该节点并在响应头返回 `X-Unsupported-Nodes: <数量>`。整份订阅没有可表达节点且存在真实转换错误时返回 `501`；已内嵌的 Otter 邀请计入可表达内容，仅按策略隐藏 Otter 不触发 Clash 的 `501`。错误响应同样保留订阅元信息、`no-store` 与 `Vary`。
 - **默认排序**：
   - 机器：`HK → KR → JP → SG → 其他亚洲 → US → DE → 其他欧洲 → 其他美洲 → 其他`（内置完整 ISO 3166-1 国家码与常见城市别名）；
   - 节点：`Reality → AnyTLS → Argo WS → CDN WS → HY2 → TUIC → SOCKS5 → Trojan → Snell → 其他`；
@@ -243,7 +248,7 @@ python3 scripts/report.py \
 
 ```bash
 pnpm install
-pnpm test                 # 运行全部 124 项 Node 内置单元测试（含 KV 低消耗预算测试）
+pnpm test                 # 全部 Node 内置测试（含 KV 预算、缓存隔离与转换回归）
 pnpm run build:single     # 使用 esbuild 打包 worker.single.js 与 dist/build-manifest.json
 pnpm run verify:runtime   # 在本机 Miniflare / workerd 中做端到端运行时验证
 pnpm run check            # Wrangler dry-run 检查

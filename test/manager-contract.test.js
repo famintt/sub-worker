@@ -122,7 +122,13 @@ for (const [entry, worker] of [["source", source], ["single", bundled]]) {
       assert.ok(yaml.includes("x-otter: |\n  " + namedOtter));
       assert.ok(!yaml.includes("type: otter"));
     }
-    assert.equal((await sub(env, "otter", "format=clash&otter=off", { "user-agent": "OTTO/1.8.0" })).status, 501);
+    for (const headers of [{}, { "user-agent": "OTTO/0.1.1 (clash-meta)" }]) {
+      const excluded = await sub(env, "otter", "format=clash&otter=off", headers);
+      assert.equal(excluded.status, 200, "policy exclusions are valid empty subscriptions, not conversion failures");
+      assert.equal(excluded.headers.get("x-unsupported-nodes"), "1");
+      assert.equal(excluded.headers.get("vary"), "User-Agent");
+      assert.equal(await excluded.text(), "mode: direct\nproxies: []\nrules:\n  - MATCH,DIRECT\n");
+    }
     assert.equal((await sub(env, "otter", "format=singbox")).status, 501);
   });
 
@@ -152,7 +158,7 @@ for (const [entry, worker] of [["source", source], ["single", bundled]]) {
 
   check("Snell6 uses a verified Mihomo version or explicit opt-in, never a frontend version", async () => {
     const env = makeEnv();
-    await post(env, "snell", ["Snell6 = snell, 192.0.2.7, 443, psk=test, version=6"]);
+    await post(env, "snell", ["Snell6 = snell, 192.0.2.7, 443, psk=test-password, version=6"]);
     for (const ua of ["mihomo/1.19.34", "Mihomo/v1.20.0"]) assert.equal((await sub(env, "snell", "format=clash", { "user-agent": ua })).status, 200);
     for (const ua of ["mihomo/1.19.33", "clash-verge/99.0.0", ""]) assert.equal((await sub(env, "snell", "format=clash", { "user-agent": ua })).status, 501);
     assert.equal((await sub(env, "snell", "format=clash&snell=5", { "user-agent": "mihomo/1.19.34" })).status, 501);

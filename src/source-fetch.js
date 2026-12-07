@@ -98,6 +98,14 @@ function mediaType(response) {
   return value === null ? null : value.split(";", 1)[0].trim().toLowerCase();
 }
 
+function cancelBody(response) {
+  // Rejected/late responses must not keep a remote stream alive. Never wait for
+  // an untrusted stream's cancel hook, and do not disturb an injected reader.
+  try {
+    if (response?.body && !response.body.locked) response.body.cancel().catch(() => {});
+  } catch { /* cleanup must never replace the fixed, non-secret error */ }
+}
+
 export async function fetchRemoteSubscription(url, allowedHosts, options = {}) {
   const validatedUrl = validateRemoteUrl(url, allowedHosts);
   const settings = options ?? {};
@@ -123,17 +131,21 @@ export async function fetchRemoteSubscription(url, allowedHosts, options = {}) {
     }, timeoutMs);
   });
 
+  let response;
   let outcome;
   try {
     const operation = (async () => {
-      const response = await globalThis.fetch(validatedUrl, {
+      response = await globalThis.fetch(validatedUrl, {
         method: "GET",
         redirect: "manual",
         credentials: "omit",
         headers: { Accept: ACCEPT_HEADER },
         signal: controller.signal,
       });
-      if (timedOut) return { status: 504, code: "source_timeout" };
+      if (timedOut) {
+        cancelBody(response);
+        return { status: 504, code: "source_timeout" };
+      }
       if (!response || !Number.isInteger(response.status) || response.status < 200 || response.status >= 300) {
         return { status: 502, code: "remote_fetch_failed" };
       }
@@ -141,9 +153,9 @@ export async function fetchRemoteSubscription(url, allowedHosts, options = {}) {
       if (type !== null && type !== "text/plain" && type !== "application/octet-stream") {
         return { status: 422, code: "unsupported_source_format" };
       }
-      // The injected reader consumes the stream with a byte limit and returns
-      // {text, tooLarge}, matching the Worker's existing readLimitedText helper.
-      const result = await readLimitedText(response, maxBytes);
+      // The reader also receives the deadline signal so it can cancel a locked
+      // stream and release its reader when the single fetch/body budget expires.
+      const result = await readLimitedText(response, maxBytes, controller.signal);
       if (result && result.tooLarge) return { status: 413, code: "source_too_large" };
       if (result && typeof result.text === "string") return { text: result.text };
       return { status: 502, code: "remote_fetch_failed" };
@@ -151,6 +163,7 @@ export async function fetchRemoteSubscription(url, allowedHosts, options = {}) {
     outcome = await Promise.race([operation, timeout]);
   } catch {
     controller.abort();
+    cancelBody(response);
     // Never pass through dependency errors, even RemoteSourceError instances:
     // an upstream exception may contain a private URL or subscription token.
     if (timedOut) fail(504, "source_timeout");
@@ -161,6 +174,7 @@ export async function fetchRemoteSubscription(url, allowedHosts, options = {}) {
 
   if (outcome.code) {
     controller.abort();
+    cancelBody(response);
     fail(outcome.status, outcome.code);
   }
   return outcome.text;

@@ -261,3 +261,14 @@ test("later invalid operators are checked after a filter that would empty the pi
   rejects([node("a")], [{ type: "filter", field: "name", mode: "include", values: [] },
     { type: "rename", replace: { from: "", to: "x" } }], "invalid_operator");
 });
+
+test("large exact-protocol filters preserve duplicate-value semantics and stable sorting", () => {
+  const nodes = Array.from({ length: 500 }, (_, i) => node(String(i), i % 2 ? "Same" : "Other", i % 3 ? "trojan" : "vless"));
+  const values = [...Array.from({ length: 10000 }, (_, i) => "missing-" + i), "trojan", "trojan", "Trojan"];
+  const operators = freeze([{ type: "filter", field: "protocol", mode: "include", values }, { type: "sort", by: "name", descending: true }]);
+  const out = applyPipeline(nodes, operators);
+  const expected = nodes.filter((item) => item.protocol === "trojan").sort((a, b) => a.name < b.name ? 1 : a.name > b.name ? -1 : 0);
+  assert.deepEqual(out.map((item) => item.id), expected.map((item) => item.id));
+  assert.deepEqual(out.map((item) => item.order), out.map((_, i) => i));
+  assert.equal(values.length, 10003);
+});

@@ -167,14 +167,15 @@ export function applyPipeline(nodes, operators = []) {
   }
   for (const operator of operators) {
     switch (operator.type) {
-      case "filter":
+      case "filter": {
+        const protocols = operator.field === "protocol" ? new Set(operator.values) : null;
         result = result.filter((node) => {
-          const matches = operator.values.some((value) => operator.field === "name"
-            ? node.name.includes(value)
-            : node.protocol === value);
+          const matches = protocols ? protocols.has(node.protocol)
+            : operator.values.some((value) => node.name.includes(value));
           return operator.mode === "include" ? matches : !matches;
         });
         break;
+      }
       case "rename":
         for (const node of result) {
           const prefix = operator.prefix ?? "";
@@ -191,13 +192,14 @@ export function applyPipeline(nodes, operators = []) {
         }
         break;
       case "sort":
-        result = result.map((node, index) => ({ node, index }))
-          .sort((a, b) => {
-            const left = a.node[operator.by];
-            const right = b.node[operator.by];
-            const comparison = left < right ? -1 : left > right ? 1 : 0;
-            return (operator.descending ? -comparison : comparison) || a.index - b.index;
-          }).map(({ node }) => node);
+        // ES2019+ sorting is stable; the independently cloned array can be sorted
+        // directly without allocating a wrapper and index for every node.
+        result.sort((a, b) => {
+          const left = a[operator.by];
+          const right = b[operator.by];
+          const comparison = left < right ? -1 : left > right ? 1 : 0;
+          return operator.descending ? -comparison : comparison;
+        });
         break;
       case "dedupe": {
         const seen = new Set();

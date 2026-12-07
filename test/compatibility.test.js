@@ -105,6 +105,7 @@ function expectSub(response, text, contentType = "text/plain; charset=utf-8", ex
     "cache-control": "no-store, max-age=0",
     "content-type": contentType,
     "profile-update-interval": "6",
+    vary: "User-Agent",
     ...extraHeaders,
   });
 }
@@ -320,7 +321,9 @@ compatibility("empty and unsupported formats retain their success/error boundary
   expectSub(await request("/sub/all/" + READ + "?singbox"), JSON.stringify({ outbounds: [] }, null, 2), "application/json; charset=utf-8", mergedHeaders(0, 0));
   await seedReport(env, "v2", [XHTTP]);
   for (const format of ["clash", "singbox"]) {
-    expectJson(await request("/sub/v2/" + READ + "?format=" + format), 501, { ok: false, error: "format cannot represent node", format, nodes: ["XHTTP"], hint: "使用 ?format=base64 保留原始链接" });
+    expectJson(await request("/sub/v2/" + READ + "?format=" + format), 501, { ok: false, error: "format cannot represent node", format, nodes: ["XHTTP"], hint: "使用 ?format=base64 保留原始链接；Otter 仅支持 OTTO X，手动导出可加 &otter=1" }, {
+      ...singleHeaders("v2"), "cache-control": "no-store, max-age=0", "profile-update-interval": "6", vary: "User-Agent", "x-unsupported-nodes": "1",
+    });
   }
   expectSub(await request("/sub/v2/" + READ), b64(XHTTP), undefined, singleHeaders("v2"));
   await seedReport(env, "v2", [XHTTP, UNICODE]);
